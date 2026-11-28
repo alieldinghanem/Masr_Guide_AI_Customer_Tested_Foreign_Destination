@@ -1,7 +1,8 @@
-import PhotoHelper from './PhotoHelper'
+import PhotoHelper, { preparePhoto } from './PhotoHelper'
+import ChatPhotoPicker from './ChatPhotoPicker'
 import ItineraryOffer from './ItineraryOffer'
 import React, { useEffect, useRef, useState } from 'react'
-import { ArrowUpRight, Bot, ChevronDown, ExternalLink, Globe2, LoaderCircle, MessageCircle, SendHorizontal, ShieldCheck, Sparkles, Trash2 } from 'lucide-react'
+import { ArrowUpRight, Bot, Camera, ChevronDown, ExternalLink, Globe2, LoaderCircle, MessageCircle, SendHorizontal, ShieldCheck, Sparkles, Trash2 } from 'lucide-react'
 import { api } from '../api'
 import { errorText, useI18n } from '../i18n'
 import { ErrorNote } from './Common'
@@ -21,7 +22,7 @@ function restoredConsultation() {
 }
 
 const MODES = ['gemini-search-grounded', 'gemini-search-unverified', 'gemini-rag-no-live-citations', 'restaurant-search-unverified', 'llm-rag', 'openai-rag', 'gemini-rag', 'gemini-configured', 'openai-configured', 'local-planner', 'gemini-intent+local-planner', 'openai-intent+local-planner', 'gemini-dialogue+local-planner', 'openai-dialogue+local-planner', 'llm-configured', 'provider-error', 'offline-preview', 'local-assistant', 'offline-fallback', 'needs-clarification', 'hotel-editorial', 'hotel-gemini-assisted', 'hotel-openai-assisted', 'hotel-guide-limited', 'restaurant-guide-limited', 'unsupported-destination', 'trip-saved', 'needs-authentication']
-const GEMINI_RESPONSE_MODES = new Set(['gemini-search-grounded', 'gemini-rag-no-live-citations', 'gemini-rag', 'gemini-dialogue+local-planner', 'hotel-gemini-assisted'])
+const GEMINI_RESPONSE_MODES = new Set(['gemini-search-grounded', 'gemini-rag-no-live-citations', 'gemini-rag', 'gemini-dialogue+local-planner', 'hotel-gemini-assisted', 'gemini-photo'])
 const OPENAI_RESPONSE_MODES = new Set(['openai-rag', 'openai-dialogue+local-planner', 'hotel-openai-assisted'])
 const AI_CONFIGURED_MODES = new Set(['gemini-configured', 'openai-configured', 'llm-configured'])
 
@@ -29,6 +30,11 @@ export default function Guide({ prompt, setPrompt, composeFocusKey = 0, messages
   const { t, lang, cityNameAr } = useI18n()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [photoOpen, setPhotoOpen] = useState(false)
+  const [photoDraft, setPhotoDraft] = useState('')
+  const [photoConsent, setPhotoConsent] = useState(false)
+  const [photoPreparing, setPhotoPreparing] = useState(false)
+  const [sentPhoto, setSentPhoto] = useState(null)
   const [savedConversations, setSavedConversations] = useState([])
   const [selectedConversation, setSelectedConversation] = useState('')
   const [currentConversation, setCurrentConversation] = useState(null)
@@ -81,7 +87,7 @@ export default function Guide({ prompt, setPrompt, composeFocusKey = 0, messages
     const log = messagesRef.current
     if (log) log.scrollTop = log.scrollHeight
   }, [messages, busy])
-  const mode = MODES.includes(guideMode) ? guideMode : 'offline-preview'
+  const mode = MODES.includes(guideMode) || GEMINI_RESPONSE_MODES.has(guideMode) ? guideMode : 'offline-preview'
   const serviceState = mode === 'provider-error' ? 'error'
     : mode === 'offline-fallback' ? 'fallback'
     : GEMINI_RESPONSE_MODES.has(mode) ? 'gemini'
@@ -207,8 +213,57 @@ export default function Guide({ prompt, setPrompt, composeFocusKey = 0, messages
       setCloudStatus(lang === 'ar' ? 'تم حذف المحادثة المحفوظة.' : 'Saved conversation deleted.')
     } catch (err) { setCloudStatus(errorText(err, t)) }
   }
-  const send = e => { e.preventDefault(); return submitQuestion(prompt.trim()) }
+  const removePhoto = () => { setPhotoDraft(''); setPhotoConsent(false); setError('') }
+  const closePhoto = () => { removePhoto(); setPhotoOpen(false) }
+  const choosePhoto = async file => {
+    removePhoto()
+    setPhotoPreparing(true)
+    try {
+      setPhotoDraft(await preparePhoto(file))
+      promptInputRef.current?.focus()
+    } catch {
+      setError(lang === 'ar' ? 'اختَر صورة JPG أو PNG أو WebP بحجم أقل من 10 ميجابايت.' : 'Choose a JPG, PNG or WebP image under 10 MB.')
+    } finally { setPhotoPreparing(false) }
+  }
+  const sendDraft = async () => {
+    if (busy || photoPreparing) return
+    const question = prompt.trim()
+    if (!photoDraft) return submitQuestion(question)
+    if (!photoConsent) return
+    if (likelyPaymentNumber(question)) {
+      setError(lang === 'ar' ? 'احذف بيانات الدفع من سؤالك قبل إرسال الصورة.' : 'Remove payment details from your question before sending the photo.')
+      return
+    }
+    const replyLanguage = question ? inferChatLanguage(question, language) : language
+    if (replyLanguage !== language) setLanguage(replyLanguage)
+    setBusy(true)
+    setError('')
+    try {
+      const result = await api('/photo-helper/ask', {
+        method: 'POST',
+        body: { image_base64: photoDraft, provider_consent: true, question, language: replyLanguage },
+      })
+      if (typeof result.answer !== 'string' || !result.answer.trim()) throw new Error('Empty photo response')
+      const label = { Arabic: 'صورة مرفقة', English: 'Attached photo', French: 'Photo jointe' }[replyLanguage]
+      const turn = { role: 'user', text: question ? `${label}: ${question}` : label }
+      setSentPhoto({ turn, image: photoDraft })
+      setMessages(previous => [...previous, turn, { role: 'assistant', text: result.answer, mode: result.mode, responseLanguage: replyLanguage }])
+      setGuideMode(result.mode)
+      setPrompt('')
+      closePhoto()
+    } catch (err) {
+      setError(err.status === 503
+        ? (lang === 'ar' ? 'المرشد مش قادر يحلل الصور حاليًا.' : 'The guide cannot analyze photos right now.')
+        : err.status === 422
+          ? (lang === 'ar' ? 'راجع الصورة واحذف أي بيانات دفع من السؤال.' : 'Check the image and remove any payment details from the question.')
+          : err.status === 502 || (!err.status && !err.code)
+            ? (lang === 'ar' ? 'تعذر تحليل الصورة. جرّب مرة تانية.' : 'The guide could not analyze the photo. Try again.')
+            : errorText(err, t))
+    } finally { setBusy(false) }
+  }
+  const send = e => { e.preventDefault(); return sendDraft() }
   const clearChat = () => {
+    closePhoto(); setSentPhoto(null)
     setMessages([]); setPrompt(''); setError(''); setTripState(null); setItinerary(null); setCurrentConversation(null); setCurrentConversationVersion(null); setCloudStatus('')
     try { sessionStorage.removeItem('masr-guide-consult-state-v2'); sessionStorage.removeItem('masr-guide-consult-plan-v2') } catch { /* private browsing */ }
   }
@@ -259,7 +314,7 @@ export default function Guide({ prompt, setPrompt, composeFocusKey = 0, messages
               <h2>{t('guide.name')}</h2>
               <span><span className={`status-dot ${['ai', 'gemini', 'openai'].includes(serviceState) ? 'ready' : ''}`} />{serviceState === 'configured' && mode === 'gemini-configured' && connection?.state === 'verified' ? (lang === 'ar' ? 'Gemini متصل مؤخرًا · الرد التالي لم يُختبر بعد' : 'Gemini recently connected · next response not yet checked') : serviceState === 'configured' && mode === 'gemini-configured' && connection?.state === 'unavailable' ? (lang === 'ar' ? 'Gemini مُعدّ · آخر محاولة اتصال فشلت' : 'Gemini configured · last connection attempt failed') : t(`guide.availability.${serviceState}`)}</span>
             </div>
-            <button type="button" className="chat-clear" onClick={clearChat} disabled={busy || (!messages.length && !prompt && !itinerary)} aria-label={t('guide.clear')} title={t('guide.clear')}><Trash2 size={16} />{t('guide.clear')}</button>
+            <button type="button" className="chat-clear" onClick={clearChat} disabled={busy || photoPreparing || (!messages.length && !prompt && !itinerary && !photoDraft)} aria-label={t('guide.clear')} title={t('guide.clear')}><Trash2 size={16} />{t('guide.clear')}</button>
             <label className="lang-picker"><Globe2 size={17} />
               <select aria-label={t('guide.langAria')} value={language} onChange={e => setLanguage(e.target.value)}>
                 {['English', 'Arabic', 'French'].map(l => <option key={l} value={l}>{t(`guide.lang.${l}`)}</option>)}
@@ -280,7 +335,11 @@ export default function Guide({ prompt, setPrompt, composeFocusKey = 0, messages
               <div className={`msg ${m.role}`} key={i}>
                 <div className="msg-avatar">{m.role === 'assistant' ? <Bot size={17} /> : t('guide.you')}</div>
                 <div className="msg-content">
-                  <div className="msg-text" dir="auto">{m.text}</div>
+                  <div className="msg-text" dir="auto">
+                    {sentPhoto?.turn === m && <img className="guide-photo-sent" src={`data:image/jpeg;base64,${sentPhoto.image}`}
+                      alt={lang === 'ar' ? 'الصورة المرسلة' : 'Sent photo'} />}
+                    {m.text}
+                  </div>
                   {m.role === 'assistant' && !!m.sources?.length && (
                     <details className="message-sources" open={m.sources.length <= 3}><summary>{t('guide.refs')} ({m.sources.filter(s => typeof s.url === 'string' && /^https:\/\//i.test(s.url)).length})</summary>
                       <div>{m.sources.filter(s => typeof s.url === 'string' && /^https:\/\//i.test(s.url)).map((s, n) => (
@@ -302,10 +361,15 @@ export default function Guide({ prompt, setPrompt, composeFocusKey = 0, messages
           </div>
           <div className="chat-compose">
             <ErrorNote text={error} />
-            {error && prompt.trim().length >= 2 && <button className="chat-retry" type="button" disabled={busy} onClick={() => submitQuestion(prompt.trim())}>{t('guide.retry')}</button>}
+            {error && !photoDraft && prompt.trim().length >= 2 && <button className="chat-retry" type="button" disabled={busy || photoPreparing} onClick={sendDraft}>{t('guide.retry')}</button>}
+            {photoOpen && <ChatPhotoPicker ar={lang === 'ar'} photo={photoDraft} consent={photoConsent} onConsent={setPhotoConsent}
+              onChoose={choosePhoto} onClose={closePhoto} onRemove={removePhoto} busy={busy || photoPreparing} />}
             <form onSubmit={send}>
-              <input ref={promptInputRef} aria-label={t('guide.askAria')} placeholder={t('guide.placeholder')} maxLength={1200} value={prompt} onChange={e => setPrompt(e.target.value)} dir="auto" />
-              <button className="send-button" type="submit" disabled={busy || prompt.trim().length < 2} aria-label={t('guide.send')}><SendHorizontal size={19} /></button>
+              <button className="guide-photo-button" type="button" disabled={busy || photoPreparing} aria-expanded={photoOpen}
+                aria-controls={photoOpen ? 'guide-photo-picker' : undefined} aria-label={lang === 'ar' ? 'أرفق صورة' : 'Attach a photo'}
+                title={lang === 'ar' ? 'أرفق صورة' : 'Attach a photo'} onClick={() => photoOpen ? closePhoto() : setPhotoOpen(true)}><Camera size={19} aria-hidden="true" /></button>
+              <input ref={promptInputRef} aria-label={t('guide.askAria')} placeholder={photoDraft ? (lang === 'ar' ? 'اسأل عن الصورة (اختياري)' : 'Ask about the photo (optional)') : t('guide.placeholder')} maxLength={1200} value={prompt} onChange={e => setPrompt(e.target.value)} dir="auto" />
+              <button className="send-button" type="submit" disabled={busy || photoPreparing || (photoDraft ? !photoConsent : prompt.trim().length < 2)} aria-label={t('guide.send')}><SendHorizontal size={19} /></button>
             </form>
             <small>{t('guide.privacy')}</small>
             <PhotoHelper ar={lang === 'ar'} disabled={busy} />

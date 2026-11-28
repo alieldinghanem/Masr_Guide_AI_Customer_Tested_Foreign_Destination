@@ -365,6 +365,34 @@ def test_mobile_photo_layout(browser):
         assert coast.nth(0).locator('h2').inner_text() == 'خليج نعمة'
         assert abs(coast.nth(0).bounding_box()['x'] - coast.nth(1).bounding_box()['x']) < 2, 'Coast mobile cards must stack'
         print('PASS mobile photo QA: 360/390/430px, Arabic RTL, unique Ibn Tulun framing, heritage/coast')
+
+        from io import BytesIO
+        from PIL import Image
+        image = BytesIO()
+        Image.new('RGB', (100, 100), 'navy').save(image, 'PNG')
+        requests = []
+        def photo_response(route):
+            requests.append(route.request.post_data_json)
+            route.fulfill(json={'answer': 'دي صورة تجريبية لشرح طريقة الإرسال.', 'mode': 'gemini-photo'})
+        page.route('**/api/photo-helper/ask', photo_response)
+        page.set_viewport_size({'width': 390, 'height': 844})
+        page.goto(f'{URL}/#/guide', wait_until='domcontentloaded')
+        page.get_by_role('button', name='أرفق صورة', exact=True).click()
+        expect(page.get_by_label('صورة من الكاميرا')).to_have_attribute('capture', 'environment')
+        page.get_by_label('صورة من الجهاز').set_input_files({
+            'name': 'sample.png', 'mimeType': 'image/png', 'buffer': image.getvalue(),
+        })
+        expect(page.get_by_alt_text('معاينة الصورة المرفقة')).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth + 2'), 'Photo controls overflow'
+        send = page.get_by_role('button', name='إرسال', exact=True)
+        expect(send).to_be_disabled()
+        assert not requests
+        page.get_by_role('checkbox', name=re.compile('Google Gemini')).check()
+        send.click()
+        expect(page.get_by_text('دي صورة تجريبية لشرح طريقة الإرسال.')).to_be_visible()
+        assert len(requests) == 1 and requests[0]['provider_consent'] is True and requests[0]['language'] == 'Arabic'
+        assert requests[0]['image_base64'] not in page.evaluate("sessionStorage.getItem('masr-guide-chat-session-v7')")
+        print('PASS mobile chat photo: capture option, real decode, consent gate, no image bytes in chat storage')
     finally:
         context.close()
 

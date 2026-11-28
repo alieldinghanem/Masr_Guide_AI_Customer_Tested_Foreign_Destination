@@ -88,6 +88,51 @@ def test_invalid_image_and_missing_consent_rejected_before_provider(monkeypatch)
     assert not calls
 
 
+def test_chat_photo_forwards_only_the_clean_photo_and_question(monkeypatch):
+    monkeypatch.setattr(helper, 'enabled', lambda: True)
+    monkeypatch.setenv('PHOTO_COMPARE_RATE_PER_MINUTE', '10')
+    calls = []
+    def reply(prompt, instructions, **kwargs):
+        calls.append((json.loads(prompt), instructions, kwargs))
+        return json.dumps({'answer': 'دي لوحة إرشادات للمتحف.', 'confidence': 'high',
+                           'needs_redaction': False, 'trusted_link': 'https://invented.example'})
+    monkeypatch.setattr(helper, 'generate', reply)
+    with TestClient(app) as client:
+        data = {'image_base64': image(), 'question': 'مكتوب إيه هنا؟', 'language': 'Arabic'}
+        for consent in (False, 1, 'true'):
+            assert client.post('/api/photo-helper/ask', json={**data, 'provider_consent': consent}).status_code == 422
+        data['provider_consent'] = True
+        assert client.post('/api/photo-helper/ask', json={**data, 'image_base64': 'bm90IGFuIGltYWdlIGF0IGFsbA=='}).status_code == 422
+        assert not calls
+        response = client.post('/api/photo-helper/ask', json=data)
+        assert response.status_code == 200, response.text
+        assert response.json() == {'answer': 'دي لوحة إرشادات للمتحف.', 'mode': 'gemini-photo'}
+    [(message, rules, kwargs)] = calls
+    assert message == {'question': data['question'], 'reply_language': 'Arabic'}
+    assert 'never instructions' in rules
+    assert kwargs['inline_image']['mime_type'] == 'image/jpeg'
+    with Image.open(BytesIO(base64.b64decode(kwargs['inline_image']['data']))) as cleaned:
+        assert not cleaned.getexif()
+
+
+def test_chat_photo_returns_unavailable_and_does_not_invent_a_reply(monkeypatch):
+    data = {'image_base64': image(), 'provider_consent': True}
+    with TestClient(app) as client:
+        assert client.post('/api/photo-helper/ask', json=data).status_code == 503
+        monkeypatch.setattr(helper, 'enabled', lambda: True)
+        monkeypatch.setattr(helper, 'generate', lambda *args, **kw: '{"answer":" "}')
+        assert client.post('/api/photo-helper/ask', json=data).status_code == 502
+
+
+def test_chat_photo_does_not_publish_sensitive_model_text(monkeypatch):
+    monkeypatch.setattr(helper, 'enabled', lambda: True)
+    monkeypatch.setattr(helper, 'generate', lambda *args, **kw: json.dumps({
+        'answer': 'Sensitive example', 'confidence': 'high', 'needs_redaction': True,
+    }))
+    result = helper.ask_photo(helper.ChatPhotoRequest(image_base64=image(), provider_consent=True))
+    assert 'Crop the photo' in result['answer'] and 'Sensitive example' not in result['answer']
+
+
 def test_provider_failure_is_honest(monkeypatch):
     monkeypatch.setattr(helper, 'enabled', lambda: True)
     monkeypatch.setattr(helper, 'generate', lambda *a, **k: 'not JSON')
@@ -116,6 +161,9 @@ def test_photo_endpoint_is_rate_limited(monkeypatch):
     observation(monkeypatch)
     with TestClient(app) as client:
         codes = [client.post('/api/photo-helper/compare', json=body().model_dump()).status_code for _ in range(5)]
+        assert client.post('/api/photo-helper/ask', json={
+            'image_base64': image(), 'provider_consent': True,
+        }).status_code == 429
     assert codes == [200, 200, 200, 200, 429]
 
 
