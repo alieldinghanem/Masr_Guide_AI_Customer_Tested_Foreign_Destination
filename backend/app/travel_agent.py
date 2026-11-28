@@ -29,6 +29,7 @@ _CITY_ALIASES = {
     'cairo': 'Cairo', 'القاهره': 'Cairo', 'القاهرة': 'Cairo', 'للقاهرة': 'Cairo',
     'giza': 'Giza', 'الجيزة': 'Giza', 'الجيزه': 'Giza',
     'luxor': 'Luxor', 'louxor': 'Luxor', 'الأقصر': 'Luxor', 'الاقصر': 'Luxor',
+    'للأقصر': 'Luxor', 'للاقصر': 'Luxor',
     'le caire': 'Cairo', 'caire': 'Cairo', 'assouan': 'Aswan', 'alexandrie': 'Alexandria',
     'aswan': 'Aswan', 'اسوان': 'Aswan', 'أسوان': 'Aswan',
     'alexandria': 'Alexandria', 'الاسكندرية': 'Alexandria', 'الإسكندرية': 'Alexandria',
@@ -485,22 +486,13 @@ def _extract_gemini(message: str, state: dict | None, available: set[str], *, pr
                     "Known cities: " + ', '.join(sorted(available)) + '. '
                     'Schema keys: action (plan/edit/question), days (integer or null), history (boolean), '
                     'beach (boolean), city_preferences (array of exact city names), '
-                    'replace_from (city name or empty string), replace_to (city name or empty string), '
-                    'extra_day_city (city name or empty string). '
+                    'replace_from (city name or empty string), replace_to (city name or empty string). '
                     'Use empty or null for things user did not say. Changes refer to existing state.')
     generator = generate_openai if provider == 'openai' else generate
     response = generator(json.dumps({'message': message, 'current_trip': state}, ensure_ascii=False),
                          instructions, json_mode=True, max_tokens=450)
     data = json.loads(response)
     return data if isinstance(data, dict) else {}
-
-
-def _valid_city(value, available):
-    if not isinstance(value, str):
-        return None
-    if value in available:
-        return value
-    return _CITY_ALIASES.get(value.lower()) if _CITY_ALIASES.get(value.lower()) in available else None
 
 
 def _explicit_replacement(message: str, state: dict, available: set[str]) -> tuple[str | None, str | None]:
@@ -570,11 +562,8 @@ def _transition_error(previous: dict, updated: dict, message: str, available: se
         if not authorized_total:
             return 'trip duration was changed without an explicit request'
     if [p['days'] for p in updated['phases']] != [p['days'] for p in previous['phases']]:
-        adding_day = bool(re.search(
-            r'(?:one more day|another day|extra day|يوم زيادة|يوم كمان|زود يوم|ضيف يوم)',
-            message.lower()))
         if not (updated['days'] != previous['days'] or
-                beach_days is not None or land_days is not None or adding_day):
+                beach_days is not None or land_days is not None):
             return 'phase allocation changed without an explicit request'
     phases = updated.get('phases', [])
     if not phases or sum(p['days'] for p in phases) != updated['days']:
@@ -932,7 +921,7 @@ def _explain_day(state: dict, day_number: int, language: str) -> dict:
             'trip_state': state, 'itinerary': None}
 
 
-def _apply_edit(state, message, cities, hint, available):
+def _apply_edit(state, message, cities, available):
     updated = deepcopy(state)
     lighter_city = _lighter_city_request(message, state, available)
     if lighter_city:
@@ -1013,21 +1002,12 @@ def _apply_edit(state, message, cities, hint, available):
         for phase in updated['phases']:
             if old in phase['cities']:
                 phase['cities'] = list(dict.fromkeys(new if c == old else c for c in phase['cities']))
-    requested_day_city = _valid_city(hint.get('extra_day_city'), available)
-    if not requested_day_city and re.search(r'(one more day|another day|extra day|يوم زيادة|يوم كمان|زود يوم|ضيف يوم)', message.lower()):
-        requested_day_city = next((c for c in cities if any(c in p['cities'] for p in updated['phases'])), None)
     if re.search(r'(?:\b(?:add|include)\b|ضيف|اضف|أضف)\s+', message.lower()) and not re.search(r'(?:one more day|another day|extra day|يوم زيادة|يوم كمان|زود يوم|ضيف يوم)', message.lower()):
         extra = [city for city in cities if not any(city in phase['cities'] for phase in updated['phases'])]
         for city in extra:
             phase = next((p for p in updated['phases'] if p['kind'] != 'beach'), updated['phases'][0])
             if len(phase['cities']) < 5 and phase['days'] > len(phase['cities']):
                 phase['cities'].append(city)
-    if requested_day_city and len(updated['phases']) > 1:
-        receiver = next((i for i, p in enumerate(updated['phases']) if requested_day_city in p['cities']), None)
-        donor = next((i for i, p in enumerate(updated['phases']) if i != receiver and p['days'] > len(p['cities'])), None)
-        if receiver is not None and donor is not None:
-            updated['phases'][receiver]['days'] += 1
-            updated['phases'][donor]['days'] -= 1
     planned_after = {city for phase in updated['phases'] for city in phase['cities']}
     updated['lighter_cities'] = [city for city in updated.get('lighter_cities', []) if city in planned_after]
     return updated
@@ -1681,17 +1661,18 @@ def _consult_travel_core(request):
         # A fully specified city-to-city transfer is handled above.
         ambiguous_city_increase = re.search(
             r'(?:\b(?:add|increase|extend)\b|(?:ن)?زود|زيد|ضيف|أضف|اضف)'
-            r'[^\n.!؟]{0,55}?(?:\d{1,2}\s*(?:days?|يوم|أيام|ايام)|'
-            r'one\s+more\s+day|another\s+day|extra\s+day|يوم(?:\s+(?:واحد|زيادة|كمان))?)',
+            r'[^\n.!؟]{0,55}?(?:\b\d{1,2}\s*(?:days?|يوم|أيام|ايام)\b|'
+            r'\b(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:(?:more|extra)\s+)?days?\b|'
+            r'\b(?:another|extra)\s+day\b|\b(?:يومين|يومان|يوم)\b)',
             _digits(message).lower(), flags=re.I)
-        if transfer is None and ambiguous_city_increase and cities:
+        if transfer is None and ambiguous_city_increase and not service_question:
             return {
                 'answer': (
                     'لم أغيّر توزيع أيام رحلتك. هل تريد زيادة إجمالي مدة الرحلة، '
                     'أم نقل الأيام من مدينة أخرى؟ اذكر المدينة التي سننقل منها الأيام.'
                     if request.language == 'Arabic' else
                     'Your trip is unchanged. Should I extend the whole trip, or transfer days '
-                    'from another city? Please specify the source city.'),
+                    'from another city? For a transfer, please specify the source city.'),
                 'mode': 'needs-clarification', 'sources': [],
                 'trip_state': state, 'itinerary': None,
             }
@@ -1730,7 +1711,7 @@ def _consult_travel_core(request):
             return {'answer': clarification, 'mode': 'needs-clarification', 'sources': [],
                     'trip_state': state, 'itinerary': None}
         # Exact city-to-city day transfers have their own deterministic guard.
-        updated = transfer if transfer is not None else _apply_edit(state, message, cities, hint, available)
+        updated = transfer if transfer is not None else _apply_edit(state, message, cities, available)
         # Transaction guard: never return a new itinerary if a model or rule
         # silently rewrites unrelated trip fields or crosses phase categories.
         transition_error = None if transfer is not None else _transition_error(state, updated, message, available)
@@ -1754,7 +1735,7 @@ def _consult_travel_core(request):
                         'mode': 'local-assistant', 'sources': [], 'trip_state': state, 'itinerary': None}
             return {'answer': 'لم أتمكن من فهم التعديل. قل مثلاً: بدل الغردقة بشرم الشيخ، أو زود يوم للأقصر.'
                     if request.language == 'Arabic' else
-                    'I could not identify a supported change. Try: Replace Hurghada with Sharm El Sheikh, or add one day to Luxor.',
+                    'I could not identify a supported change. Try: Replace Hurghada with Sharm El Sheikh, or extend the whole trip by one day in Luxor.',
                     'mode': mode, 'sources': [], 'trip_state': state, 'itinerary': None}
     elif state and action != 'plan':
         updated = state
