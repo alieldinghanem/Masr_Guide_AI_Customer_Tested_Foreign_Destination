@@ -356,6 +356,61 @@ def _apply_relative_extension(state: dict, amount: int, city: str | None) -> dic
     return updated
 
 
+_CITY_INCREASE_QUESTION = {
+    'Arabic': ('لم أغيّر توزيع أيام رحلتك. هل تريد زيادة إجمالي مدة الرحلة، '
+               'أم نقل الأيام من مدينة أخرى؟ اذكر المدينة التي سننقل منها الأيام.'),
+    'English': ('Your trip is unchanged. Should I extend the whole trip, or transfer days '
+                'from another city? For a transfer, please specify the source city.'),
+}
+
+
+def _pending_city_increase(history) -> tuple[int, str] | None:
+    if len(history) < 2:
+        return None
+    previous, clarification = history[-2:]
+    if (previous.role != 'user' or clarification.role != 'assistant'
+            or clarification.content not in _CITY_INCREASE_QUESTION.values()):
+        return None
+    # Only recover an amount and destination literally stated in the previous
+    # user turn. Full matches exclude negation, conditions, and mixed edits.
+    prior = _digits(re.sub(r'[\u064b-\u065f\u0670]', '', previous.content)).strip(' .!؟?')
+    english_counts = dict(zip(
+        ('one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'),
+        range(1, 11),
+    ))
+    english = re.fullmatch(
+        r'(?:please\s+)?add\s+(?P<count>\d{1,2}|a|an|' + '|'.join(english_counts)
+        + r')\s+(?:(?:more|extra)\s+)?days?\s+(?:to|in|for)\s+(?P<city>.+)', prior,
+    )
+    arabic = re.fullmatch(
+        r'(?:زود|زيد|ضيف|أضف|اضف)\s+(?:(?P<count>\d{1,2})\s*(?:يوم|أيام|ايام)'
+        r'|(?P<words>يومين|يومان|يوم(?:\s+واحد)?))\s+(?:في\s+|ل\s*)?(?P<city>.+)', prior,
+    )
+    if english:
+        count = english['count']
+        amount = int(count) if count.isdecimal() else english_counts.get(count, 1)
+        return (amount, city) if (city := _CITY_ALIASES.get(english['city'])) else None
+    if arabic:
+        raw_city = arabic['city']
+        city = _CITY_ALIASES.get(raw_city)
+        if city is None and raw_city.startswith('ل'):
+            city = _CITY_ALIASES.get('ال' + raw_city[1:])
+        amount = 2 if arabic['words'] in ('يومين', 'يومان') else 1
+        if arabic['count']:
+            amount = int(arabic['count'])
+        return (amount, city) if city else None
+    return None
+
+
+def _extended_trip_answer(amount: int, total: int, city: str, arabic: bool) -> str:
+    if arabic:
+        return (f'زودت إجمالي مدة الرحلة {amount} يوم إلى {total} أيام، '
+                f'وضفت الزيادة إلى {CITY_AR.get(city, city)} من غير ما أقلل أيام أي مدينة أخرى.')
+    unit = 'day' if amount == 1 else 'days'
+    return (f'I extended the total trip by {amount} {unit} to {total} days and allocated '
+            f'the extra time to {city}, without reducing any other city.')
+
+
 def wants_beach(message: str) -> bool:
     return (any(w in message.lower() for w in _BEACH) or
             bool(re.search(r'\bswim(?:ming)?\b', message.lower()) and not
@@ -699,6 +754,58 @@ def _explicit_day_transfer(state: dict, message: str, available: set[str]) -> di
         kind, interests = 'mixed', ['culture', 'history']
     updated['phases'].insert(index+1, {'kind':kind,'days':amount,'cities':[target],'interests':interests})
     return updated
+
+
+def _city_increase_followup(request, message: str, state: dict, available: set[str]) -> dict | None:
+    reply = message.lower().strip(' .!؟?')
+    extend = re.fullmatch(
+        r'(?:زود|زيد|مدد)\s+(?:(?:الإجمالي|الاجمالي)|(?:إجمالي|اجمالي)\s+(?:مدة\s+)?الرحلة|مدة\s+الرحلة)'
+        r'|extend\s+(?:the\s+)?(?:whole\s+trip|entire\s+trip|trip|total(?:\s+duration)?)'
+        r'|increase\s+the\s+total(?:\s+duration)?', reply,
+    )
+    transfer = re.fullmatch(
+        r'(?:انقل(?:ه|ها|هم)?\s+من|(?:move|transfer)\s+(?:(?:it|them|the\s+days?)\s+)?from)\s+(.+)', reply,
+    )
+    if not extend and not transfer:
+        return None
+    # An exact named source is required. Allow other transfer requests (e.g.
+    # with an explicit destination) to continue through the normal router.
+    donor = _CITY_ALIASES.get(transfer[1]) if transfer else None
+    if transfer and not donor:
+        return None
+    arabic = request.language == 'Arabic'
+    unchanged = {'mode': 'needs-clarification', 'sources': [], 'trip_state': state, 'itinerary': None}
+    pending = _pending_city_increase(request.history)
+    if not pending:
+        return {**unchanged, 'answer': (
+            'لسه ما عدّلتش رحلتك. قل لي عايز تزود كام يوم ولأي مدينة، ومن أنهي مدينة لو هتنقل أيام.'
+            if arabic else 'Your trip is unchanged. Tell me how many days to add and to which city, '
+            'and name the source city if you want to move days.')}
+    amount, city = pending
+    if extend:
+        updated = _apply_relative_extension(state, amount, city if city in available else None)
+        if updated is None:
+            return {**unchanged, 'answer': (
+                'الزيادة دي مش ممكنة في الخطة الحالية. اتأكد إن المدينة موجودة في الرحلة وإن الإجمالي ما يعدّيش 30 يوم.'
+                if arabic else 'That extension does not fit your current plan. Check that the city is '
+                'on your itinerary and the total stays within 30 days.')}
+        answer = _extended_trip_answer(amount, updated['days'], city, arabic)
+    else:
+        updated = _explicit_day_transfer(state, f'Move {amount} days from {donor} to {city}', available)
+        if updated is None:
+            return {**unchanged, 'answer': (
+                'النقل ده مش ممكن بتوزيع الأيام الحالي. تأكد إن المدينتين في الرحلة وإن المدينة اللي هتنقل منها هيفضل فيها يوم على الأقل.'
+                if arabic else 'That transfer does not fit your current allocation. Both cities must be on '
+                'the itinerary, and at least one day must remain in the source city.')}
+        unit = 'day' if amount == 1 else 'days'
+        answer = (f'نقلت {amount} يوم من {CITY_AR.get(donor, donor)} إلى {CITY_AR.get(city, city)}. '
+                  f'إجمالي الرحلة {updated["days"]} يوم.'
+                  if arabic else f'I moved {amount} {unit} from {donor} to {city}. '
+                  f'Your trip still totals {updated["days"]} days.')
+    checked = TripState.model_validate(updated).model_dump()
+    itinerary = _make_plan(checked, 'ar' if arabic else 'en')
+    return {'answer': answer, 'mode': 'local-planner', 'sources': itinerary.get('sources', []),
+            'trip_state': checked, 'itinerary': itinerary}
 
 
 def _lighter_city_request(message: str, state: dict, available: set[str]) -> str | None:
@@ -1274,6 +1381,8 @@ def _consult_travel_core(request):
         if safety:
             return {**safety, 'itinerary': None, 'trip_state': state}
     if state:
+        if (day_increase := _city_increase_followup(request, message, state, available)) is not None:
+            return day_increase
         if (reset_day := _requested_day_reset(message)) is not None:
             arabic = request.language == 'Arabic'
             if not 1 <= reset_day <= state['days']:
@@ -1642,14 +1751,7 @@ def _consult_travel_core(request):
                         'trip_state': state, 'itinerary': None}
             checked = TripState.model_validate(extended)
             itinerary = _make_plan(checked.model_dump(), 'ar' if request.language == 'Arabic' else 'en')
-            city_name = CITY_AR.get(extension_city, extension_city) if request.language == 'Arabic' else extension_city
-            answer = (
-                f'زودت إجمالي مدة الرحلة {extension_amount} يوم إلى {checked.days} أيام، '
-                f'وضفت الزيادة إلى {city_name} من غير ما أقلل أيام أي مدينة أخرى.'
-                if request.language == 'Arabic' else
-                f'I extended the total trip by {extension_amount} day(s) to {checked.days} days and added '
-                f'them to {city_name}, without reducing any other city.'
-            )
+            answer = _extended_trip_answer(extension_amount, checked.days, extension_city, request.language == 'Arabic')
             return _with_verified_dialogue(request, message, {
                 'answer': answer, 'mode': 'local-planner', 'sources': itinerary.get('sources', []),
                 'trip_state': checked.model_dump(), 'itinerary': itinerary})
@@ -1667,12 +1769,7 @@ def _consult_travel_core(request):
             _digits(message).lower(), flags=re.I)
         if transfer is None and ambiguous_city_increase and not service_question:
             return {
-                'answer': (
-                    'لم أغيّر توزيع أيام رحلتك. هل تريد زيادة إجمالي مدة الرحلة، '
-                    'أم نقل الأيام من مدينة أخرى؟ اذكر المدينة التي سننقل منها الأيام.'
-                    if request.language == 'Arabic' else
-                    'Your trip is unchanged. Should I extend the whole trip, or transfer days '
-                    'from another city? For a transfer, please specify the source city.'),
+                'answer': _CITY_INCREASE_QUESTION.get(request.language, _CITY_INCREASE_QUESTION['English']),
                 'mode': 'needs-clarification', 'sources': [],
                 'trip_state': state, 'itinerary': None,
             }
