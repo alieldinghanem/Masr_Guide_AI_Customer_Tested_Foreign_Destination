@@ -26,20 +26,73 @@ def test_real_visitor_compound_arrival_pyramids_and_swimming():
     assert result['trip_state']['traveler_profile']['children_ages'] == [4, 9]
 
 
-@pytest.mark.parametrize('message', [
-    'Day 1 must be arrival and rest only. Please fix it.',
-    'خلي اليوم الأول وصول وراحة فقط بدون زيارات',
+@pytest.mark.parametrize('message,day_number', [
+    ('Day 1 must be arrival and rest only. Please fix it.', 1),
+    ('خلي اليوم الأول وصول وراحة فقط بدون زيارات', 1),
+    ('خلي اليوم التاني راحة فقط بدون زيارات', 2),
+    ('خلي تالت يوم راحة فقط بدون زيارات', 3),
+    ('خلي اليوم الرابع راحة فقط بدون زيارات', 4),
 ])
-def test_rest_edit_persists_without_moving_other_days(message):
+def test_rest_edit_persists_without_moving_other_days(message, day_number):
     start = ask('Plan 5 days in Cairo for history with children')
-    edited = ask(message, start['trip_state'])
+    language = 'Arabic' if message.startswith('خلي') else 'English'
+    edited = consult_travel(ConsultRequest(message=message, trip_state=start['trip_state'], language=language))
     assert edited['itinerary'], edited['answer']
-    assert edited['trip_state']['day_overrides'][1]['max_stops'] == 0
-    assert not edited['itinerary']['days'][0]['stops']
-    assert [[s['place']['id'] for s in d['stops']] for d in edited['itinerary']['days'][1:]] == [
-        [s['place']['id'] for s in d['stops']] for d in start['itinerary']['days'][1:]]
-    restored = ask('Explain day 1', edited['trip_state'])
-    assert 'Al-Azhar' not in restored['answer']
+    assert edited['trip_state']['day_overrides'][day_number]['max_stops'] == 0
+    assert not edited['itinerary']['days'][day_number - 1]['stops']
+    def other_visits(response):
+        return [(d['city'], [s['place']['id'] for s in d['stops']])
+                for d in response['itinerary']['days'] if d['day'] != day_number]
+    assert other_visits(edited) == other_visits(start)
+    restored = ask(f'Explain day {day_number}', edited['trip_state'])
+    assert restored['answer'].startswith(f'Day {day_number} in Cairo:')
+    assert restored['sources'] == []
+
+
+def test_ambiguous_arabic_ordinal_and_overlong_day_number_do_not_change_the_trip():
+    start = ask('Plan 5 days in Cairo for history with children')
+    for message in ('خلي يوم تاني راحة فقط بدون زيارات', 'خلي اليوم 200 راحة فقط بدون زيارات'):
+        result = ask(message, start['trip_state'])
+        assert result['mode'] == 'needs-clarification'
+        assert result['trip_state'] == start['trip_state']
+
+
+@pytest.mark.parametrize('request_text', [
+    'Make day {day} rest only. No visits.',
+    'Make day {day} one family-friendly activity.',
+    'خلي يوم {day} نشاط واحد مناسب للأطفال',
+])
+def test_day_edit_never_moves_swimming_onto_another_day(request_text):
+    start = ask('Plan 6 days in Hurghada with two swimming days for a family')
+    day = next(d['day'] for d in start['itinerary']['days'] if d.get('swimming_day'))
+    edit = ask(request_text.format(day=day), start['trip_state'])
+    assert edit['mode'] == 'needs-clarification'
+    assert edit['itinerary'] is None
+    assert edit['trip_state'] == start['trip_state']
+
+
+@pytest.mark.parametrize('question,language', [
+    ('Restore Day 2', 'English'),
+    ('رجّع اليوم التاني زي ما كان', 'Arabic'),
+])
+def test_reset_rest_day_reinstates_original_stops_and_keeps_other_edits(question, language):
+    start = ask('Plan 5 days in Cairo for history with children')
+    one = ask('Make day 4 rest only. No visits.', start['trip_state'])
+    both = ask('Make day 2 rest only. No visits.', one['trip_state'])
+    assert not both['itinerary']['days'][1]['stops']
+    restored = consult_travel(ConsultRequest(message=question, trip_state=both['trip_state'], language=language))
+    assert restored['mode'] == 'local-planner'
+    assert restored['trip_state'] == one['trip_state']
+    visits = lambda itinerary: [[s['place']['id'] for s in d['stops']] for d in itinerary['days']]
+    assert visits(restored['itinerary']) == visits(one['itinerary'])
+
+
+def test_resetting_a_day_without_a_specific_edit_keeps_current_plan():
+    start = ask('Plan 5 days in Cairo for history with children')
+    result = ask('Restore Day 2', start['trip_state'])
+    assert result['mode'] == 'local-assistant'
+    assert result['trip_state'] == start['trip_state']
+    assert result['itinerary'] is None
 
 
 def test_compound_correction_asks_before_reallocating_cities():

@@ -817,25 +817,29 @@ def _requested_day(message: str) -> int | None:
     return _day_number(text)
 
 
+_ARABIC_DAY_ORDINALS = {
+    'أول': 1, 'اول': 1, 'ثاني': 2, 'تاني': 2, 'ثالث': 3, 'تالت': 3, 'رابع': 4,
+    'خامس': 5, 'سادس': 6, 'سابع': 7, 'ثامن': 8, 'تامن': 8, 'تاسع': 9, 'عاشر': 10,
+}
+_ARABIC_ORDINAL_PATTERN = '|'.join(_ARABIC_DAY_ORDINALS)
+_ENGLISH_DAY_ORDINALS = {'one': 1, 'first': 1, 'two': 2, 'second': 2, 'three': 3, 'third': 3}
+_DAY_REFERENCE = re.compile(
+    r'\b(?:اليوم|يوم)\s*(?:رقم\s*)?(\d{1,2})\b|'
+    rf'\b(?:اليوم|يوم)\s+ال({_ARABIC_ORDINAL_PATTERN})\b|'
+    rf'\b(?:ال)?({_ARABIC_ORDINAL_PATTERN})\s+يوم\b|'
+    r'\bday\s*(\d{1,2}|one|two|three|first|second|third)\b|'
+    r'\b(first|second|third)\s+day\b'
+)
+
+
 def _day_number(text: str) -> int | None:
-    text = _digits(text.lower()).strip(' .!?؟')
-    match = re.search(r'(?:اليوم|يوم)\s*(?:رقم\s*)?(\d{1,2}|الأول|الاول|الثاني|الثالث)|'
-                      r'(?:أول|اول|ثاني|ثالث)\s+يوم|\bday\s*(\d{1,2}|one|two|three|first|second|third)\b|'
-                      r'\b(first|second|third)\s+day\b', text)
+    match = _DAY_REFERENCE.search(_digits(text.lower()))
     if not match:
         return None
-    if match.group(0).startswith(('أول', 'اول', 'first')):
-        return 1
-    if match.group(0).startswith(('ثاني', 'second')):
-        return 2
-    if match.group(0).startswith(('ثالث', 'third')):
-        return 3
-    value = next((part for part in match.groups() if part), '')
-    return int(value) if value.isdigit() else {
-        'الأول': 1, 'الاول': 1, 'one': 1, 'first': 1,
-        'الثاني': 2, 'two': 2, 'second': 2,
-        'الثالث': 3, 'three': 3, 'third': 3,
-    }.get(value)
+    value = next(part for part in match.groups() if part)
+    if value.isdigit():
+        return int(value)
+    return _ARABIC_DAY_ORDINALS.get(value) or _ENGLISH_DAY_ORDINALS.get(value)
 
 
 def _single_activity_day_edit(message: str) -> int | None:
@@ -843,9 +847,47 @@ def _single_activity_day_edit(message: str) -> int | None:
     text = _digits(message.lower())
     if not re.search(r'\b(?:make|change|set|keep|reduce|limit)\b|خلي|غير|غيّر|خفف|قلل', text):
         return None
-    if not re.search(r'(?:نشاط|زيارة|مكان)\s*(?:واحد|واحدة|1)\b|\b(?:one|single|1)\s+(?:activity|stop|visit)\b', text):
+    if not re.search(r'(?:نشاط|زيارة|مكان)\s*(?:واحد|واحدة|1)\b|'
+                     r'\b(?:one|single|1)\s+(?:family(?:[- ]friendly)?\s+)?(?:activity|stop|visit)\b', text):
         return None
     return _day_number(text)
+
+
+def _requested_day_reset(message: str) -> int | None:
+    text = _digits(message.lower().replace('ّ', '')).strip(' .!?؟')
+    match = _DAY_REFERENCE.search(text)
+    if not match:
+        return None
+    prefix, suffix = text[:match.start()].strip(), text[match.end():].strip()
+    if prefix in ('restore', 'reset', 'please restore', 'please reset', 'رجع', 'رجعلي', 'أعد', 'اعد'):
+        if suffix in ('', 'to its original plan', 'to the original plan', 'زي ما كان', 'زي الأول', 'زي الاول', 'لخطته الأصلية'):
+            return _day_number(text)
+    return None
+
+
+def _preview_day_edit(state, day, override, lang):
+    updated = deepcopy(state)
+    overrides = updated.setdefault('day_overrides', {})
+    if override is None:
+        overrides.pop(day, None)
+    else:
+        overrides[day] = override
+    updated = TripState.model_validate(updated).model_dump()
+    itinerary = _make_plan(updated, lang)
+    before = _make_plan(state, lang)['days']
+    after = itinerary['days']
+    if any(original != revised for original, revised in zip(before, after, strict=True) if original['day'] != day):
+        raise ValueError('A single-day edit would also change another day')
+    return updated, itinerary
+
+
+def _day_edit_conflict(state, day, language):
+    arabic = language == 'Arabic'
+    answer = (f'تعديل اليوم {day} هيأثر على أيام تانية أو يتعارض مع معلم أو سباحة طلبتها. '
+              'تحب تختار يومًا مختلفًا؟ الخطة زي ما هي.' if arabic else
+              f'Changing Day {day} would affect other days or conflict with a requested attraction or swimming day. '
+              'Would you like to pick a different day? Your itinerary is unchanged.')
+    return {'answer': answer, 'mode': 'needs-clarification', 'sources': [], 'trip_state': state, 'itinerary': None}
 
 
 def _explain_day(state: dict, day_number: int, language: str) -> dict:
@@ -1252,6 +1294,21 @@ def _consult_travel_core(request):
         if safety:
             return {**safety, 'itinerary': None, 'trip_state': state}
     if state:
+        if (reset_day := _requested_day_reset(message)) is not None:
+            arabic = request.language == 'Arabic'
+            if not 1 <= reset_day <= state['days']:
+                return _explain_day(state, reset_day, request.language)
+            if reset_day not in state.get('day_overrides', {}):
+                return {'answer': (f'اليوم {reset_day} ما عليهوش تعديل منفصل. برنامجك زي ما هو.' if arabic else
+                                   f'Day {reset_day} has no individual changes to reset. Your itinerary is unchanged.'),
+                        'mode': 'local-assistant', 'sources': [], 'trip_state': state, 'itinerary': None}
+            try:
+                updated, itinerary = _preview_day_edit(state, reset_day, None, 'ar' if arabic else 'en')
+            except ValueError:
+                return _day_edit_conflict(state, reset_day, request.language)
+            return {'answer': (f'رجّعت اليوم {reset_day} لخطته الأصلية وحافظت على باقي الأيام.' if arabic else
+                               f'I restored Day {reset_day} to its original plan and kept the other days.'),
+                    'mode': 'local-planner', 'sources': itinerary['sources'], 'trip_state': updated, 'itinerary': itinerary}
         planned_cities = {c for phase in state['phases'] for c in phase['cities']}
         accommodation_question = bool(re.search(r'\bhotels?\b|\brestaurants?\b|فندق|فنادق|مطعم|مطاعم', lowered))
         constraint_edit = bool(re.search(r'\b(?:add|include|visit|want|missed|forgot|fix|replace|swap)\b|ضيف|أضف|اضف|نزور|زور|عايز|أريد|اريد|نسيت|فاتك', lowered))
@@ -1270,14 +1327,13 @@ def _consult_travel_core(request):
                 return {'answer': ('حدد رقم اليوم المطلوب للراحة؛ الخطة لم تتغير.' if request.language == 'Arabic' else
                                    'Which existing day should be rest only? Your trip is unchanged.'),
                         'mode': 'needs-clarification', 'sources': [], 'trip_state': state, 'itinerary': None}
-            updated = deepcopy(state)
-            updated.setdefault('day_overrides', {})[day] = {'max_stops': 0, 'family_friendly': state['family']}
             try:
-                itinerary = _make_plan(updated, 'ar' if request.language == 'Arabic' else 'en')
+                updated, itinerary = _preview_day_edit(
+                    state, day, {'max_stops': 0, 'family_friendly': state['family']},
+                    'ar' if request.language == 'Arabic' else 'en',
+                )
             except ValueError:
-                return {'answer': ('يوم الراحة يتعارض مع أيام السباحة أو المعالم المطلوبة. أي قيد تريد تغييره؟ الخطة كما هي.' if request.language == 'Arabic' else
-                                   'That rest day conflicts with requested swimming days or attractions. Which constraint should change? Your trip is unchanged.'),
-                        'mode': 'needs-clarification', 'sources': [], 'trip_state': state, 'itinerary': None}
+                return _day_edit_conflict(state, day, request.language)
             return {'answer': (f'عدّلت اليوم {day} ليكون وصولًا أو راحة فقط بلا زيارات، مع الحفاظ على بقية الأيام والمدن.' if request.language == 'Arabic' else
                                f'I changed Day {day} to arrival / rest only with no sightseeing. Other days and cities are unchanged.'),
                     'mode': 'local-planner', 'sources': itinerary['sources'], 'trip_state': updated, 'itinerary': itinerary}
@@ -1287,12 +1343,14 @@ def _consult_travel_core(request):
                                if request.language == 'Arabic' else
                                f'The trip has {state["days"]} days. Day {edited_day} is outside it; no change was made.'),
                     'mode': 'needs-clarification', 'sources': [], 'trip_state': state, 'itinerary': None}
-        updated = deepcopy(state)
         family_day = bool(re.search(r'اطفال|أطفال|طفل|عائلي|kids?|children|family|child', lowered))
-        updated.setdefault('day_overrides', {})[edited_day] = {
-            'max_stops': 1, 'family_friendly': family_day}
-        checked = TripState.model_validate(updated)
-        itinerary = _make_plan(checked.model_dump(), 'ar' if request.language == 'Arabic' else 'en')
+        try:
+            updated, itinerary = _preview_day_edit(
+                state, edited_day, {'max_stops': 1, 'family_friendly': family_day},
+                'ar' if request.language == 'Arabic' else 'en',
+            )
+        except ValueError:
+            return _day_edit_conflict(state, edited_day, request.language)
         edited = itinerary['days'][edited_day - 1]
         if not edited['stops']:
             return {'answer': ('مش لاقي نشاطًا مناسبًا يمكن إضافته لليوم ده مع وقت الانتقال والراحة؛ الخطة كما هي.'
@@ -1306,7 +1364,7 @@ def _consult_travel_core(request):
                   if request.language == 'Arabic' else
                   f'I changed Day {edited_day} to one {"family-friendly " if family_day else ""}activity: {place["name"]}. Other days and cities are unchanged.')
         return {'answer': answer, 'mode': 'local-planner', 'sources': itinerary['sources'],
-                'trip_state': checked.model_dump(), 'itinerary': itinerary}
+                'trip_state': updated, 'itinerary': itinerary}
     if state and (requested_day := _requested_day(message)) is not None:
         return _explain_day(state, requested_day, request.language)
     if state and re.fullmatch(r'\s*(?:تمام|موافق|ماشي|حلو|كويس|ok|okay|looks good|sounds good|yes)[.!؟\s]*', lowered):
