@@ -57,6 +57,44 @@ def test_ambiguous_arabic_ordinal_and_overlong_day_number_do_not_change_the_trip
         assert result['trip_state'] == start['trip_state']
 
 
+@pytest.mark.parametrize('request_text', [
+    'Make day {day} rest only. No visits.',
+    'Make day {day} one family-friendly activity.',
+    'خلي يوم {day} نشاط واحد مناسب للأطفال',
+])
+def test_day_edit_never_moves_swimming_onto_another_day(request_text):
+    start = ask('Plan 6 days in Hurghada with two swimming days for a family')
+    day = next(d['day'] for d in start['itinerary']['days'] if d.get('swimming_day'))
+    edit = ask(request_text.format(day=day), start['trip_state'])
+    assert edit['mode'] == 'needs-clarification'
+    assert edit['itinerary'] is None
+    assert edit['trip_state'] == start['trip_state']
+
+
+@pytest.mark.parametrize('question,language', [
+    ('Restore Day 2', 'English'),
+    ('رجّع اليوم التاني زي ما كان', 'Arabic'),
+])
+def test_reset_rest_day_reinstates_original_stops_and_keeps_other_edits(question, language):
+    start = ask('Plan 5 days in Cairo for history with children')
+    one = ask('Make day 4 rest only. No visits.', start['trip_state'])
+    both = ask('Make day 2 rest only. No visits.', one['trip_state'])
+    assert not both['itinerary']['days'][1]['stops']
+    restored = consult_travel(ConsultRequest(message=question, trip_state=both['trip_state'], language=language))
+    assert restored['mode'] == 'local-planner'
+    assert restored['trip_state'] == one['trip_state']
+    visits = lambda itinerary: [[s['place']['id'] for s in d['stops']] for d in itinerary['days']]
+    assert visits(restored['itinerary']) == visits(one['itinerary'])
+
+
+def test_resetting_a_day_without_a_specific_edit_keeps_current_plan():
+    start = ask('Plan 5 days in Cairo for history with children')
+    result = ask('Restore Day 2', start['trip_state'])
+    assert result['mode'] == 'local-assistant'
+    assert result['trip_state'] == start['trip_state']
+    assert result['itinerary'] is None
+
+
 def test_compound_correction_asks_before_reallocating_cities():
     start = ask('Plan 7 days in Cairo')
     correction = ask('You missed the pyramids and the two swimming days. Also, I arrive at 8 pm, '
