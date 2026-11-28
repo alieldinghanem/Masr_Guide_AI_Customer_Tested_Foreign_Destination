@@ -1104,3 +1104,17 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,te
 .photo-helper input[type=checkbox]{width:18px;height:18px;min-height:18px;max-width:18px;flex:0 0 18px;padding:0;border-radius:3px}
 
 .consult-map{display:inline-flex;align-items:center;gap:4px;margin-inline-start:8px;min-height:28px;color:#8e3b09;font-weight:700;text-decoration:underline}
+
+.guide-photo-button{display:grid;place-items:center;inline-size:44px;block-size:44px;flex:none;border:0;border-radius:8px;background:transparent;color:var(--mg-primary,#a94610)}
+.guide-photo-button:hover,.guide-photo-button[aria-expanded=true]{background:#faf0e9}
+.guide-photo-button:disabled{opacity:.5}
+.guide-photo-picker{margin-block-end:9px;padding:10px;border:1px solid #ead8c9;border-radius:10px;background:#fdf9f5}
+.guide-photo-actions,.guide-photo-preview{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.guide-photo-actions button,.guide-photo-preview button{display:inline-flex;align-items:center;gap:5px;min-height:44px;padding:4px 9px;border:0;border-radius:7px;background:#fff;color:#81350b;font:inherit;font-size:13px}
+.guide-photo-actions .guide-photo-close{margin-inline-start:auto;min-width:44px;justify-content:center}
+.guide-photo-preview{margin-block:8px}
+.guide-photo-preview img,.guide-photo-sent{display:block;max-width:100%;width:132px;max-height:140px;object-fit:contain;border-radius:8px}
+.guide-photo-sent{margin-block-end:6px}
+.guide-photo-consent{display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:1.6}
+.mg-chat-home .guide-photo-consent input[type=checkbox],.guide-photo-consent input[type=checkbox]{inline-size:17px;block-size:17px;min-height:17px;flex:0 0 17px;margin-block-start:2px}
+.chat-compose form input{min-width:0}

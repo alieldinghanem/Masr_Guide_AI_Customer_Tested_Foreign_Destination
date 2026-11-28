@@ -23,7 +23,7 @@ def _limit(name: str, default: int) -> int:
 
 def sensitive_requests(request) -> int:
     path, method = request.url.path, request.method
-    if method == 'POST' and path == '/api/photo-helper/compare':
+    if method == 'POST' and path in ('/api/photo-helper/compare', '/api/photo-helper/ask'):
         bucket, limit = 'photo-compare', _limit('PHOTO_COMPARE_RATE_PER_MINUTE', 4)
     elif method == 'POST' and path == '/api/auth/login':
         bucket, limit = 'login', _limit('AUTH_LOGIN_RATE_PER_MINUTE', 15)

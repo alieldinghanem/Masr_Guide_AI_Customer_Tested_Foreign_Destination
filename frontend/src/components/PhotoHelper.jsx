@@ -4,18 +4,38 @@ import { api } from '../api'
 
 export async function preparePhoto(file) {
   if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type) || file.size > 10 * 1024 * 1024) throw new Error('image')
-  const bitmap = await createImageBitmap(file)
+  let source
   try {
+    if (typeof createImageBitmap === 'function') {
+      try { source = await createImageBitmap(file) } catch { /* try the native image decoder */ }
+    }
+    if (!source) {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(reader.result)
+        reader.onerror = reject
+        reader.readAsDataURL(file)
+      })
+      source = new Image()
+      await new Promise((resolve, reject) => {
+        source.onload = resolve
+        source.onerror = reject
+        source.src = dataUrl
+      })
+    }
     const canvas = document.createElement('canvas')
     for (const edge of [960, 720, 480]) {
-      const scale = Math.min(1, edge / Math.max(bitmap.width, bitmap.height))
-      canvas.width = Math.max(1, Math.round(bitmap.width * scale)); canvas.height = Math.max(1, Math.round(bitmap.height * scale))
-      canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+      const scale = Math.min(1, edge / Math.max(source.width, source.height))
+      canvas.width = Math.max(1, Math.round(source.width * scale))
+      canvas.height = Math.max(1, Math.round(source.height * scale))
+      canvas.getContext('2d').drawImage(source, 0, 0, canvas.width, canvas.height)
       const data = canvas.toDataURL('image/jpeg', .7).split(',')[1]
       if (data.length <= 266664) return data
     }
     throw new Error('image')
-  } finally { bitmap.close() }
+  } finally {
+    source?.close?.()
+  }
 }
 
 export default function PhotoHelper({ ar = false, disabled = false }) {
