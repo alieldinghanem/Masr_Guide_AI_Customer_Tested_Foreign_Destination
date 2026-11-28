@@ -1,6 +1,7 @@
 """Direct regression tests for the customer-reported chatbot failures."""
 from collections import Counter
 
+from app import travel_agent
 from app.database import initialize
 from app.guide import offline_answer
 from app.conversation_router import special_reply
@@ -60,6 +61,40 @@ def test_explicit_arabic_total_extension_preserves_every_other_city(tmp_path, mo
     assert reply['mode'] == 'local-planner'
     assert reply['trip_state']['days'] == 8
     assert _allocation(reply) == {'Cairo': 4, 'Luxor': 2, 'Hurghada': 2}
+
+
+def test_day_increase_requires_an_explicit_total_extension_or_a_named_donor(tmp_path, monkeypatch):
+    monkeypatch.setenv('DATABASE_PATH', str(tmp_path / 'travel.sqlite3'))
+    monkeypatch.setenv('AI_PROVIDER', 'offline')
+    initialize()
+    start = consult_travel(ConsultRequest(
+        message='Plan 14 days in Egypt: 5 days in Cairo, 4 days in Luxor, and 5 days in Hurghada.',
+        language='English',
+    ))
+    assert _allocation(start) == {'Cairo': 5, 'Luxor': 4, 'Hurghada': 5}
+    state = start['trip_state']
+    monkeypatch.setenv('AI_PROVIDER', 'gemini')
+    monkeypatch.setenv('GEMINI_API_KEY', 'test-only-key')
+    monkeypatch.setattr(travel_agent, '_extract_gemini',
+                        lambda *args, **kwargs: {'action': 'edit', 'extra_day_city': 'Luxor'})
+    for message, language, clarity in (
+        ('Add one day to Luxor', 'English', 'extend the whole trip'),
+        ('زود يوم للأقصر', 'Arabic', 'زيادة إجمالي'),
+        ('ضيف يومين للأقصر', 'Arabic', 'زيادة إجمالي'),
+    ):
+        reply = consult_travel(ConsultRequest(message=message, language=language, trip_state=state))
+        assert reply['mode'] == 'needs-clarification'
+        assert reply['trip_state'] == state
+        assert reply['itinerary'] is None
+        assert clarity in reply['answer']
+
+    monkeypatch.setenv('AI_PROVIDER', 'offline')
+    for message, language, expected in (
+        ('زود إجمالي الرحلة يوم للأقصر', 'Arabic', {'Cairo': 5, 'Luxor': 5, 'Hurghada': 5}),
+        ('Move 1 day from Cairo to Luxor', 'English', {'Cairo': 4, 'Luxor': 5, 'Hurghada': 5}),
+    ):
+        reply = consult_travel(ConsultRequest(message=message, language=language, trip_state=state))
+        assert _allocation(reply) == expected
 
 
 def test_total_extension_with_protected_cities_targets_only_named_city(tmp_path, monkeypatch):
