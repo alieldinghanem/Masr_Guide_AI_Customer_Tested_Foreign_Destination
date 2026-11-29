@@ -1,6 +1,9 @@
 """Direct regression tests for the customer-reported chatbot failures."""
 from collections import Counter
 
+import pytest
+
+from app import travel_agent
 from app.database import initialize
 from app.guide import offline_answer
 from app.conversation_router import special_reply
@@ -60,6 +63,126 @@ def test_explicit_arabic_total_extension_preserves_every_other_city(tmp_path, mo
     assert reply['mode'] == 'local-planner'
     assert reply['trip_state']['days'] == 8
     assert _allocation(reply) == {'Cairo': 4, 'Luxor': 2, 'Hurghada': 2}
+
+
+def test_day_increase_requires_an_explicit_total_extension_or_a_named_donor(tmp_path, monkeypatch):
+    monkeypatch.setenv('DATABASE_PATH', str(tmp_path / 'travel.sqlite3'))
+    monkeypatch.setenv('AI_PROVIDER', 'offline')
+    initialize()
+    start = consult_travel(ConsultRequest(
+        message='Plan 14 days in Egypt: 5 days in Cairo, 4 days in Luxor, and 5 days in Hurghada.',
+        language='English',
+    ))
+    assert _allocation(start) == {'Cairo': 5, 'Luxor': 4, 'Hurghada': 5}
+    state = start['trip_state']
+    monkeypatch.setenv('AI_PROVIDER', 'gemini')
+    monkeypatch.setenv('GEMINI_API_KEY', 'test-only-key')
+    monkeypatch.setattr(travel_agent, '_extract_gemini',
+                        lambda *args, **kwargs: {'action': 'edit', 'extra_day_city': 'Luxor'})
+    for message, language, clarity in (
+        ('Add one day to Luxor', 'English', 'extend the whole trip'),
+        ('زود يوم للأقصر', 'Arabic', 'زيادة إجمالي'),
+        ('ضيف يومين للأقصر', 'Arabic', 'زيادة إجمالي'),
+    ):
+        reply = consult_travel(ConsultRequest(message=message, language=language, trip_state=state))
+        assert reply['mode'] == 'needs-clarification'
+        assert reply['trip_state'] == state
+        assert reply['itinerary'] is None
+        assert clarity in reply['answer']
+
+    monkeypatch.setenv('AI_PROVIDER', 'offline')
+    for message, language, expected in (
+        ('زود إجمالي الرحلة يوم للأقصر', 'Arabic', {'Cairo': 5, 'Luxor': 5, 'Hurghada': 5}),
+        ('Move 1 day from Cairo to Luxor', 'English', {'Cairo': 4, 'Luxor': 5, 'Hurghada': 5}),
+    ):
+        reply = consult_travel(ConsultRequest(message=message, language=language, trip_state=state))
+        assert _allocation(reply) == expected
+
+
+@pytest.mark.parametrize(('request_text', 'language', 'choice', 'choice_language', 'expected'), [
+    ('زوّد يوم للأقصر', 'Arabic', 'زود الإجمالي', 'Arabic',
+     {'Cairo': 5, 'Luxor': 5, 'Hurghada': 5}),
+    ('ضيف يومين للأقصر', 'Arabic', 'انقلهم من القاهرة', 'Arabic',
+     {'Cairo': 3, 'Luxor': 6, 'Hurghada': 5}),
+    ('Add one more day to Luxor', 'English', 'Extend the whole trip', 'English',
+     {'Cairo': 5, 'Luxor': 5, 'Hurghada': 5}),
+    ('Add 2 days to Luxor', 'English', 'Move them from Cairo', 'English',
+     {'Cairo': 3, 'Luxor': 6, 'Hurghada': 5}),
+    ('Add two days to Luxor', 'English', 'زود إجمالي الرحلة', 'Arabic',
+     {'Cairo': 5, 'Luxor': 6, 'Hurghada': 5}),
+])
+def test_day_increase_follows_the_travelers_short_answer(
+        client, monkeypatch, request_text, language, choice, choice_language, expected):
+    monkeypatch.setenv('AI_PROVIDER', 'offline')
+    monkeypatch.setenv('CHAT_RATE_LIMIT_PER_MINUTE', '1000')
+
+    def send(**payload):
+        response = client.post('/api/consult', json=payload)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    start = send(
+        message='Plan 14 days for my family: 5 days in Cairo, 4 days in Luxor, and 5 days in Hurghada.',
+        language='English',
+    )
+    state = start['trip_state']
+    assert _allocation(start) == {'Cairo': 5, 'Luxor': 4, 'Hurghada': 5}
+    pending = send(message=request_text, language=language, trip_state=state)
+    assert pending['mode'] == 'needs-clarification'
+    assert pending['trip_state'] == state
+    assert pending['itinerary'] is None
+
+    result = send(message=choice, language=choice_language, trip_state=state, history=[
+        {'role': 'user', 'content': request_text},
+        {'role': 'assistant', 'content': pending['answer']},
+    ])
+    assert result['mode'] == 'local-planner'
+    assert _allocation(result) == expected
+    assert result['trip_state']['days'] == sum(expected.values())
+    assert {phase['cities'][0]: phase['days'] for phase in result['trip_state']['phases']} == expected
+    assert [phase['cities'] for phase in result['trip_state']['phases']] == [
+        phase['cities'] for phase in state['phases']
+    ]
+    assert state['family'] is True
+    assert {k: v for k, v in result['trip_state'].items() if k not in ('days', 'phases')} == {
+        k: v for k, v in state.items() if k not in ('days', 'phases')
+    }
+    assert ('الأقصر' if choice_language == 'Arabic' else 'Luxor') in result['answer']
+
+
+def test_day_increase_rejects_stale_context_and_impossible_changes(tmp_path, monkeypatch):
+    monkeypatch.setenv('DATABASE_PATH', str(tmp_path / 'travel.sqlite3'))
+    monkeypatch.setenv('AI_PROVIDER', 'offline')
+    initialize()
+    start = consult_travel(ConsultRequest(
+        message='Plan 29 days: 2 days in Cairo, 15 days in Luxor, and 12 days in Hurghada.',
+        language='English',
+    ))
+    state = start['trip_state']
+    assert _allocation(start) == {'Cairo': 2, 'Luxor': 15, 'Hurghada': 12}
+    command = 'Add two days to Luxor'
+    pending = consult_travel(ConsultRequest(message=command, trip_state=state))
+    assert pending['mode'] == 'needs-clarification'
+    past = [ChatTurn(role='user', content=command), ChatTurn(role='assistant', content=pending['answer'])]
+    for choice, history, reason in (
+        ('Extend the whole trip', past, '30 days'),
+        ('Move them from Cairo', past, 'at least one day'),
+        ('Move them from Aswan', past, 'Both cities'),
+        ('Extend the whole trip', [], 'Tell me how many days'),
+        ('Extend the whole trip', past + [
+            ChatTurn(role='user', content='Where is the Luxor Temple?'),
+            ChatTurn(role='assistant', content='Luxor Temple is on the east bank of the Nile.'),
+        ], 'Tell me how many days'),
+        ('Extend the whole trip', [
+            ChatTurn(role='user', content='Do not add one day to Luxor'),
+            past[1],
+        ], 'Tell me how many days'),
+    ):
+        result = consult_travel(ConsultRequest(message=choice, history=history, trip_state=state))
+        assert result['mode'] == 'needs-clarification'
+        assert reason in result['answer']
+        assert result['trip_state'] == state
+        assert result['itinerary'] is None
 
 
 def test_total_extension_with_protected_cities_targets_only_named_city(tmp_path, monkeypatch):
@@ -315,6 +438,48 @@ def test_current_admission_price_variants_do_not_return_catalogue_description():
         reply = special_reply(message, language)
         assert reply['mode'] == 'local-assistant'
         assert 'سعر' in reply['answer'] or 'price' in reply['answer']
+
+
+@pytest.mark.parametrize(('message', 'language', 'name'), [
+    ('Recommend a beach for swimming in Dahab, not diving. I am with children.', 'English', 'Dahab public beaches'),
+    ('رشحلي شاطئ للسباحة في دهب، مش مكان غطس. الأطفال أعمارهم ٤ و٧ سنين.', 'Arabic', 'شواطئ دهب العامة'),
+])
+def test_place_recommendation_with_children_does_not_edit_the_trip(tmp_path, monkeypatch, message, language, name):
+    monkeypatch.setenv('DATABASE_PATH', str(tmp_path / 'travel.sqlite3'))
+    monkeypatch.setenv('AI_PROVIDER', 'offline')
+    initialize()
+    start = consult_travel(ConsultRequest(
+        message='Plan 14 days: 5 days in Cairo, 4 days in Luxor, and 5 days in Hurghada.',
+    ))
+    state = start['trip_state']
+    assert state['family'] is False
+    for trip in (None, state):
+        reply = consult_travel(ConsultRequest(message=message, language=language, trip_state=trip))
+        assert reply['mode'] == 'local-assistant'
+        assert name in reply['answer']
+        assert reply['sources'][0]['id'] == 'coast:dahab'
+        assert reply['trip_state'] == trip
+        assert reply['itinerary'] is None
+
+
+@pytest.mark.parametrize(('message', 'language', 'instruction'), [
+    ('How much is a Grand Egyptian Museum ticket for a non-Egyptian adult?', 'English', 'Non-Egyptian Adult'),
+    ('بكام دخول المتحف المصري الكبير لشخص بالغ أجنبي؟', 'Arabic', 'بالغ غير مصري'),
+    ('Combien coûte un billet pour le Grand Musée égyptien ?', 'French', 'catégorie de visiteur'),
+])
+def test_gem_ticket_question_links_to_official_ticketing_without_a_live_quote(
+        tmp_path, monkeypatch, message, language, instruction):
+    monkeypatch.setenv('DATABASE_PATH', str(tmp_path / 'travel.sqlite3'))
+    monkeypatch.setenv('AI_PROVIDER', 'offline')
+    initialize()
+    start = consult_travel(ConsultRequest(message='Plan 5 days in Cairo.'))
+    for trip in (None, start['trip_state']):
+        result = consult_travel(ConsultRequest(message=message, language=language, trip_state=trip))
+        assert result['mode'] == 'local-assistant'
+        assert instruction in result['answer']
+        assert result['sources'][0]['url'] == 'https://tickets.gem.eg/'
+        assert result['itinerary'] is None
+        assert result['trip_state'] == trip
 
 
 def test_compound_citadel_history_and_evening_outing_answers_both_parts(tmp_path, monkeypatch):
