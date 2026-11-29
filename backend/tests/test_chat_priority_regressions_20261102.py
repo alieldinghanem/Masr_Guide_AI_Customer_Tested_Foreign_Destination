@@ -185,6 +185,82 @@ def test_day_increase_rejects_stale_context_and_impossible_changes(tmp_path, mon
         assert result['itinerary'] is None
 
 
+@pytest.mark.parametrize(('question', 'language', 'confirmation', 'reply_language'), [
+    ('ظبّطلي الدنيا', 'Arabic', 'تمام نفّذ الاقتراح', 'Arabic'),
+    ('Review my itinerary', 'English', 'اعمل كده', 'Arabic'),
+    ('ظبطلي الرحلة', 'Arabic', 'Apply the suggestion', 'English'),
+])
+def test_review_offers_a_single_verified_change_then_applies_it(
+        tmp_path, monkeypatch, question, language, confirmation, reply_language):
+    monkeypatch.setenv('DATABASE_PATH', str(tmp_path / 'travel.sqlite3'))
+    monkeypatch.setenv('AI_PROVIDER', 'offline')
+    initialize()
+    original = consult_travel(ConsultRequest(
+        message='Plan 14 days for my family: 5 days in Cairo, 4 days in Luxor, and 5 days in Hurghada.',
+    ))
+    state = original['trip_state']
+    monkeypatch.setenv('AI_PROVIDER', 'gemini')
+    monkeypatch.setenv('GEMINI_API_KEY', 'test-only-key')
+    monkeypatch.setattr(travel_agent, '_extract_gemini', lambda *a, **kw: pytest.fail('Review must stay local'))
+    proposal = consult_travel(ConsultRequest(message=question, language=language, trip_state=state))
+    assert proposal['mode'] == 'needs-clarification'
+    assert proposal['trip_state'] == state
+    assert proposal['itinerary'] is None
+    assert ('نفّذ الاقتراح' if language == 'Arabic' else 'Apply the suggestion') in proposal['answer']
+    history = [
+        ChatTurn(role='user', content=question),
+        ChatTurn(role='assistant', content=proposal['answer']),
+    ]
+    approved = consult_travel(ConsultRequest(
+        message=confirmation, language=reply_language, trip_state=state, history=history,
+    ))
+    assert approved['mode'] == 'local-planner'
+    assert _allocation(approved) == _allocation(original)
+    assert approved['trip_state']['phases'] == state['phases']
+    overrides = approved['trip_state']['day_overrides']
+    assert len(overrides) == 1
+    day = next(iter(overrides))
+    assert overrides[day] == {'max_stops': 1, 'family_friendly': True}
+    assert len(original['itinerary']['days'][day - 1]['stops']) > 1
+    stop = approved['itinerary']['days'][day - 1]['stops']
+    assert len(stop) == 1
+    assert stop[0]['place']['name_ar' if language == 'Arabic' else 'name'] in proposal['answer']
+    planner_language = 'ar' if reply_language == 'Arabic' else 'en'
+    previous = travel_agent._make_plan(state, planner_language)['days']
+    assert all(before == after for before, after in zip(previous, approved['itinerary']['days'], strict=True)
+               if before['day'] != day)
+
+    for answer, recent in (
+        ('تمام', history),
+        (confirmation, [history[0], ChatTurn(role='assistant', content='An unrelated answer.')]),
+        (confirmation, history + [
+            ChatTurn(role='user', content='Where is Karnak?'),
+            ChatTurn(role='assistant', content='It is in Luxor.'),
+        ]),
+    ):
+        no_change = consult_travel(ConsultRequest(
+            message=answer, language=reply_language, trip_state=state, history=recent,
+        ))
+        assert no_change['trip_state'] == state
+        assert no_change['itinerary'] is None
+    repeated = consult_travel(ConsultRequest(
+        message=confirmation, language=reply_language, trip_state=approved['trip_state'], history=history,
+    ))
+    assert repeated['trip_state'] == approved['trip_state']
+    assert repeated['itinerary'] is None
+
+
+def test_trip_review_without_an_itinerary_asks_for_the_trip_details(tmp_path, monkeypatch):
+    monkeypatch.setenv('DATABASE_PATH', str(tmp_path / 'travel.sqlite3'))
+    monkeypatch.setenv('AI_PROVIDER', 'offline')
+    initialize()
+    result = consult_travel(ConsultRequest(message='ممكن تظبطلي الدنيا؟', language='Arabic'))
+    assert result['mode'] == 'needs-clarification'
+    assert result['trip_state'] is None
+    assert result['itinerary'] is None
+    assert 'كام يوم' in result['answer']
+
+
 def test_total_extension_with_protected_cities_targets_only_named_city(tmp_path, monkeypatch):
     monkeypatch.setenv('DATABASE_PATH', str(tmp_path / 'travel.sqlite3'))
     monkeypatch.delenv('GEMINI_API_KEY', raising=False)
