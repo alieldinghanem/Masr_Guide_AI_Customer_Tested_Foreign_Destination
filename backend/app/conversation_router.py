@@ -11,6 +11,44 @@ LANG_AR = 'Arabic'
 LANG_EN = 'English'
 LANG_FR = 'French'
 
+_GEM_NAME = re.compile(
+    r'\b(?:grand egyptian museum|gem|grand mus[ée]e [ée]gyptien)\b|المتحف المصر[يى] الكبير', re.I,
+)
+_TICKET = re.compile(r'تذكر[ةه]|تذاكر|دخول|\b(?:tickets?|admission|entry fee|entrance fee|billets?|entr[ée]e)\b', re.I)
+_TICKET_QUESTION = re.compile(
+    r'سعر|أسعار|اسعار|بكام|تكلفة|أحجز|احجز|حجز|شراء|'
+    r'\b(?:how much|prices?|costs?|fees?|book|booking|buy|purchase|combien|tarifs?|r[ée]server|acheter)\b', re.I,
+)
+
+
+def _gem_ticket_question(message: str) -> bool:
+    return bool(_GEM_NAME.search(message) and _TICKET.search(message) and _TICKET_QUESTION.search(message))
+
+
+def is_place_information_request(message: str) -> bool:
+    """Identify standalone place questions before applying trip/profile changes."""
+    if re.search(
+        r'\b(?:trip|itinerary|holiday|voyage|add|replace|remove|replan|reschedule|change|modify|swap|extend|shorten)\b'
+        r'|\b(?:suggest|recommend|build|make|create)\s+(?:[\w-]+\s+){0,4}plan\b'
+        r'|رحلة|رحلتي|الرحله|برنامج|جدول|خطط|خطة|زو[ّ]?د|ضيف|أضف|اضف|انقل|استبدل|غي[ّ]?ر|شيل|احذف',
+        message, re.I,
+    ):
+        return False
+    if _gem_ticket_question(message):
+        return True
+    return bool(
+        re.search(
+            r'\b(?:recommend|suggest|where can|where should|which|what are|any|looking for|can (?:i|we) swim)\b'
+            r'|رشح|ترشح|تنصح|اقترح|أقترح|فين|أين|اي شاطئ|أي شاطئ|عايز شاطئ|عاوز شاطئ|recommande|conseille',
+            message, re.I,
+        )
+        and re.search(
+            r'\b(?:beaches?|swim(?:ming)?|museums?|attractions?|restaurants?|hotels?|plages?|baignade|mus[ée]es?)\b'
+            r'|شاط[ئيي]|شواط|سباح|أعوم|اعوم|متحف|متاحف|معلم|مطعم|مطاعم|فندق|فنادق',
+            message, re.I,
+        )
+    )
+
 
 def _affirmed_dive_request(text: str) -> bool:
     """Ignore excluded activities while retaining genuine dive-safety questions."""
@@ -57,7 +95,7 @@ def detect_language(message: str, fallback: str = LANG_EN) -> str:
         return LANG_EN
     if re.search(r'(?:speak|reply|respond|answer) (?:to me )?in french|بالفرنساوي|parlez en fran[çc]ais|en fran[çc]ais', t):
         return LANG_FR
-    if re.search(r'\b(?:bonjour|bonsoir|salut|merci|parlez|français|francais|comment aller|louxor|assouan|je vais|je voudrais|je suis|je veux|pouvez-vous|peux-tu|avec mes enfants|pour cinq jours|dix jours|pendant \w+ jours)\b', t):
+    if re.search(r'\b(?:bonjour|bonsoir|salut|merci|parlez|français|francais|comment aller|louxor|assouan|je vais|je voudrais|je suis|je veux|pouvez-vous|peux-tu|avec mes enfants|pour cinq jours|dix jours|pendant \w+ jours|combien co[uû]te(?:nt)?)\b', t):
         return LANG_FR
     arabic_letters = len(re.findall(r'[\u0621-\u064a]', t))
     latin_letters = len(re.findall(r'[a-z]', t))
@@ -176,6 +214,15 @@ def special_reply(message: str, language: str, history=None) -> dict | None:
         return reply('ما عنديش تأكيد مباشر لدخول الشاطئ أو سعره ومواعيده الآن. بعض الشواطئ لها قواعد دخول مختلفة؛ تحقق من إدارة الشاطئ أو موقعه الرسمي قبل السفر.',
                      'I cannot verify this beach’s current access, fees or hours. Check directly with the beach operator or its official site before travelling.',
                      'Je ne peux pas vérifier l’accès, les tarifs ou les horaires actuels de cette plage. Consultez son gestionnaire ou son site officiel avant de partir.')
+    if _gem_ticket_question(t):
+        result = reply(
+            'شوف السعر الحالي من بوابة تذاكر المتحف المصري الكبير الرسمية [1]. اختار تاريخ الزيارة ونوع التذكرة وفئة الزائر، زي بالغ غير مصري، عشان يظهر السعر قبل الدفع.',
+            'Check the current price on the Grand Egyptian Museum’s official ticketing site [1]. Choose a visit date, ticket type and visitor category, such as Non-Egyptian Adult, to see the price before paying.',
+            'Consultez le tarif actuel sur la billetterie officielle du Grand Musée égyptien [1]. Choisissez la date, le billet et la catégorie de visiteur pour afficher le prix avant paiement.',
+        )
+        result['sources'] = [{'number': 1, 'id': 'gem-ticketing', 'title': 'Grand Egyptian Museum — Official tickets',
+                              'title_ar': 'المتحف المصري الكبير — التذاكر الرسمية', 'url': 'https://tickets.gem.eg/'}]
+        return result
     if re.search(r'(?:book (?:a |the )?(?:hotel|tour|activity)|reserve (?:a |the )?(?:hotel|tour)|احجز|حجز (?:فندق|رحلة)|réserver|réservation)', t):
         return reply('ممكن أساعدك تختار وجهات وتجارب، لكن لم يتم أي حجز أو دفع من خلال المحادثة. الحجوزات الفعلية تحتاج مزود خدمة معتمد وتأكيدًا مستقلًا منه.',
                      'I can help you compare options, but no booking or payment has been made in this chat. Real reservations require a verified provider and their confirmation.',

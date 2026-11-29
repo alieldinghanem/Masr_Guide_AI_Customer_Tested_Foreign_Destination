@@ -328,6 +328,16 @@ describe('Guide', () => {
     expect(calls.find(c => c.path === '/consult').body.language).toBe('Arabic')
   })
 
+  it('uses the reply language for reference links while retaining the site language', async () => {
+    const { user } = await setup({ lang: 'ar' })
+    await user.click(nav('المرشد الذكي'))
+    await user.type(screen.getByLabelText('اسأل المرشد السياحي'), 'Tell me about Karnak')
+    await user.click(screen.getByRole('button', { name: 'إرسال' }))
+    expect(await screen.findByText('Reference links (1)')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /\[1\] Karnak Temple Complex/ })).toBeInTheDocument()
+    expect(screen.getByLabelText('اسأل المرشد السياحي')).toBeInTheDocument()
+  })
+
   it('shows a localised rate-limit error', async () => {
     const { user } = await setup({ chatStatus: 429 })
     await user.click(nav('AI guide'))

@@ -14,7 +14,7 @@ from copy import deepcopy
 from typing import Any
 from fastapi import HTTPException
 
-from .conversation_router import detect_language
+from .conversation_router import detect_language, is_place_information_request
 from .catalog_extra import CITY_AR
 from .database import all_places
 from .gemini_client import gemini_key, generate
@@ -1303,6 +1303,25 @@ def _with_verified_dialogue(request, message: str, response: dict) -> dict:
     return {**response, 'answer': answer, 'mode': mode or response['mode']}
 
 
+def _answer_travel_question(request, message):
+    try:
+        return answer_chat(request)
+    except HTTPException as exc:
+        if exc.status_code != 502:
+            raise
+        # Keep a sourced local answer available when the provider is down.
+        from .guide import retrieve, offline_answer
+        places = retrieve(message)
+        sources = [dict(number=i, title=p['name'], title_ar=p['name_ar'],
+                        city=p['city'], id=p['id'], url=p['source_url'])
+                   for i, p in enumerate(places, 1)]
+        warning = ('تعذّر الاتصال بالذكاء الاصطناعي؛ دي معلومات محلية محدودة وليست إجابة مولدة: '
+                   if request.language == 'Arabic' else
+                   'The AI service is temporarily unavailable. Showing limited local references, not an AI reply: ')
+        return {'answer': warning + offline_answer(places, request.language),
+                'sources': sources, 'mode': 'offline-fallback'}
+
+
 def _consult_travel_core(request):
     # Egyptian colloquial requests often include shadda: خلّي / بدّل / زوّد.
     # Parse the normalized text but retain the original visitor turn and history
@@ -1671,23 +1690,7 @@ def _consult_travel_core(request):
             'then I can add days to one city without changing the others.'),
                 'mode': 'needs-clarification', 'sources': [], 'trip_state': None, 'itinerary': None}
     if not do_plan:
-        try:
-            result = answer_chat(request)
-        except HTTPException as exc:
-            if exc.status_code != 502:
-                raise
-            # The tourist app can still show verified local catalogue snippets
-            # when the AI provider is down. Explicitly label the downgrade.
-            from .guide import retrieve, offline_answer
-            places = retrieve(message)
-            sources = [dict(number=i, title=p['name'], title_ar=p['name_ar'],
-                            city=p['city'], id=p['id'], url=p['source_url'])
-                       for i, p in enumerate(places, 1)]
-            warning = ('تعذّر الاتصال بالذكاء الاصطناعي؛ دي معلومات محلية محدودة وليست إجابة مولدة: '
-                       if request.language == 'Arabic' else
-                       'The AI service is temporarily unavailable. Showing limited local references, not an AI reply: ')
-            result = {'answer': warning + offline_answer(places, request.language),
-                      'sources': sources, 'mode': 'offline-fallback'}
+        result = _answer_travel_question(request, message)
         if state and result.get('mode') == 'offline-preview' and not result.get('sources'):
             # The catalogue has no match, but the structured itinerary is
             # authoritative context. Acknowledge it rather than asking again
@@ -2000,6 +2003,10 @@ def consult_travel(request):
     """Carry explicit traveler details independently of itinerary transitions."""
     from .traveler_profile import update_profile
     original = request.trip_state.model_dump() if request.trip_state else None
+    if original and is_place_information_request(request.message):
+        language = _reply_language(request.message, request.language)
+        result = _answer_travel_question(request.model_copy(update={'language': language}), request.message)
+        return {**result, 'trip_state': original, 'itinerary': None}
     profile = (original or {}).get('traveler_profile', {})
     if not original:
         for turn in request.history:

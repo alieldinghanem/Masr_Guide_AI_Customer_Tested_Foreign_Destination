@@ -5,6 +5,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { ArrowUpRight, Bot, Camera, ChevronDown, ExternalLink, Globe2, LoaderCircle, MessageCircle, SendHorizontal, ShieldCheck, Sparkles, Trash2 } from 'lucide-react'
 import { api } from '../api'
 import { errorText, useI18n } from '../i18n'
+import { MESSAGES } from '../messages'
 import { ErrorNote } from './Common'
 import { getSession } from './Account'
 import { likelyPaymentNumber, scrubPaymentNumber } from '../paymentSafety'
@@ -25,6 +26,11 @@ const MODES = ['gemini-search-grounded', 'gemini-search-unverified', 'gemini-rag
 const GEMINI_RESPONSE_MODES = new Set(['gemini-search-grounded', 'gemini-rag-no-live-citations', 'gemini-rag', 'gemini-dialogue+local-planner', 'hotel-gemini-assisted', 'gemini-photo'])
 const OPENAI_RESPONSE_MODES = new Set(['openai-rag', 'openai-dialogue+local-planner', 'hotel-openai-assisted'])
 const AI_CONFIGURED_MODES = new Set(['gemini-configured', 'openai-configured', 'llm-configured'])
+const REFERENCE_LABELS = {
+  Arabic: MESSAGES.ar['guide.refs'],
+  English: MESSAGES.en['guide.refs'],
+  French: 'Liens de référence',
+}
 
 export default function Guide({ prompt, setPrompt, composeFocusKey = 0, messages, setMessages, language, setLanguage, guideMode, setGuideMode, openTrip, onNavigate, initialConnection = null, home = false }) {
   const { t, lang, cityNameAr } = useI18n()
@@ -341,7 +347,7 @@ export default function Guide({ prompt, setPrompt, composeFocusKey = 0, messages
                     {m.text}
                   </div>
                   {m.role === 'assistant' && !!m.sources?.length && (
-                    <details className="message-sources" open={m.sources.length <= 3}><summary>{t('guide.refs')} ({m.sources.filter(s => typeof s.url === 'string' && /^https:\/\//i.test(s.url)).length})</summary>
+                    <details className="message-sources" open={m.sources.length <= 3}><summary dir="auto">{REFERENCE_LABELS[m.responseLanguage || language] || t('guide.refs')} ({m.sources.filter(s => typeof s.url === 'string' && /^https:\/\//i.test(s.url)).length})</summary>
                       <div>{m.sources.filter(s => typeof s.url === 'string' && /^https:\/\//i.test(s.url)).map((s, n) => (
                         <a href={s.url} key={s.id || s.url || n} target="_blank" rel="noopener noreferrer">
                           [{s.number ?? n + 1}] {(m.responseLanguage || language) === 'Arabic' && s.title_ar ? s.title_ar : s.title}<ExternalLink size={12} />

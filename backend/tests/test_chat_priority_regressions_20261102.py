@@ -440,6 +440,48 @@ def test_current_admission_price_variants_do_not_return_catalogue_description():
         assert 'سعر' in reply['answer'] or 'price' in reply['answer']
 
 
+@pytest.mark.parametrize(('message', 'language', 'name'), [
+    ('Recommend a beach for swimming in Dahab, not diving. I am with children.', 'English', 'Dahab public beaches'),
+    ('رشحلي شاطئ للسباحة في دهب، مش مكان غطس. الأطفال أعمارهم ٤ و٧ سنين.', 'Arabic', 'شواطئ دهب العامة'),
+])
+def test_place_recommendation_with_children_does_not_edit_the_trip(tmp_path, monkeypatch, message, language, name):
+    monkeypatch.setenv('DATABASE_PATH', str(tmp_path / 'travel.sqlite3'))
+    monkeypatch.setenv('AI_PROVIDER', 'offline')
+    initialize()
+    start = consult_travel(ConsultRequest(
+        message='Plan 14 days: 5 days in Cairo, 4 days in Luxor, and 5 days in Hurghada.',
+    ))
+    state = start['trip_state']
+    assert state['family'] is False
+    for trip in (None, state):
+        reply = consult_travel(ConsultRequest(message=message, language=language, trip_state=trip))
+        assert reply['mode'] == 'local-assistant'
+        assert name in reply['answer']
+        assert reply['sources'][0]['id'] == 'coast:dahab'
+        assert reply['trip_state'] == trip
+        assert reply['itinerary'] is None
+
+
+@pytest.mark.parametrize(('message', 'language', 'instruction'), [
+    ('How much is a Grand Egyptian Museum ticket for a non-Egyptian adult?', 'English', 'Non-Egyptian Adult'),
+    ('بكام دخول المتحف المصري الكبير لشخص بالغ أجنبي؟', 'Arabic', 'بالغ غير مصري'),
+    ('Combien coûte un billet pour le Grand Musée égyptien ?', 'French', 'catégorie de visiteur'),
+])
+def test_gem_ticket_question_links_to_official_ticketing_without_a_live_quote(
+        tmp_path, monkeypatch, message, language, instruction):
+    monkeypatch.setenv('DATABASE_PATH', str(tmp_path / 'travel.sqlite3'))
+    monkeypatch.setenv('AI_PROVIDER', 'offline')
+    initialize()
+    start = consult_travel(ConsultRequest(message='Plan 5 days in Cairo.'))
+    for trip in (None, start['trip_state']):
+        result = consult_travel(ConsultRequest(message=message, language=language, trip_state=trip))
+        assert result['mode'] == 'local-assistant'
+        assert instruction in result['answer']
+        assert result['sources'][0]['url'] == 'https://tickets.gem.eg/'
+        assert result['itinerary'] is None
+        assert result['trip_state'] == trip
+
+
 def test_compound_citadel_history_and_evening_outing_answers_both_parts(tmp_path, monkeypatch):
     monkeypatch.setenv('DATABASE_PATH', str(tmp_path / 'travel.sqlite3'))
     monkeypatch.delenv('GEMINI_API_KEY', raising=False)
