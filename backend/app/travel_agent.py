@@ -986,6 +986,100 @@ def _day_edit_conflict(state, day, language):
     return {'answer': answer, 'mode': 'needs-clarification', 'sources': [], 'trip_state': state, 'itinerary': None}
 
 
+def _single_activity_answer(day, place, family_day, language):
+    if language == 'Arabic':
+        activity = 'نشاط واحد مناسب للأطفال' if family_day else 'نشاط واحد'
+        rest = '، مع وقت راحة' if family_day else ''
+        return f'عدّلت اليوم {day} إلى {activity}: {place["name_ar"]}{rest}. باقي الأيام والمدن كما هي.'
+    activity = 'family-friendly activity' if family_day else 'activity'
+    return f'I changed Day {day} to one {activity}: {place["name"]}. Other days and cities are unchanged.'
+
+
+_TRIP_REVIEW = re.compile(
+    r'(?:(?:ممكن|لو سمحت)\s+)?ت?(?:ظبط(?:لي|لنا)?|اضبط(?:لي)?|رتب(?:لي|لنا)?|راجع(?:لي)?)\s+'
+    r'(?:الدنيا|الرحل[ةه]|رحلتي|رحلتنا|البرنامج|الخطة)(?:\s+(?:كده|كدا|لو سمحت))?'
+    r'|(?:(?:can|could) you\s+|please\s+)?(?:review|improve|fix|organize|sort out)\s+'
+    r'(?:my|our|the)\s+(?:trip|itinerary|plan)(?:\s+please)?'
+)
+_REVIEW_APPROVAL = re.compile(
+    r'(?:(?:أيوه|ايوه|تمام|ماشي)[,،]?\s+)?(?:نفذ(?:ه| الاقتراح)?|طبق الاقتراح|اعمل كد[ها])'
+    r'|(?:yes[,]?\s+)?(?:apply (?:it|the suggestion)|go ahead|do (?:it|that))'
+)
+
+
+def _review_text(message):
+    return re.sub(r'[\u064b-\u065f\u0670]', '', message.lower()).strip(' .!؟?،')
+
+
+def _day_review_question(day, place, language):
+    number, visits = day['day'], len(day['stops'])
+    if language == 'Arabic':
+        city = CITY_AR.get(day['city'], day['city'])
+        return (f'اليوم {number} في {city} فيه {visits} زيارات. أقترح نكتفي بزيارة {place["name_ar"]} '
+                'ونسيب باقي اليوم مفتوح. تحب أطبّق التعديل؟ قل «نفّذ الاقتراح».')
+    return (f'Day {number} in {day["city"]} has {visits} stops. I suggest making {place["name"]} '
+            'the only stop and leaving the rest of the day free. To make that change, say “Apply the suggestion.”')
+
+
+def _trip_review_reply(request, message, state):
+    normalized = _review_text(message)
+    review = _TRIP_REVIEW.fullmatch(normalized)
+    confirmation = _REVIEW_APPROVAL.fullmatch(normalized)
+    previous_answer = ''
+    if confirmation and len(request.history) >= 2:
+        previous, proposed = request.history[-2:]
+        if (previous.role == 'user' and proposed.role == 'assistant'
+                and _TRIP_REVIEW.fullmatch(_review_text(previous.content))):
+            previous_answer = proposed.content
+    if not review and not (state and confirmation):
+        return None
+
+    arabic = request.language == 'Arabic'
+    unchanged = {'mode': 'needs-clarification', 'sources': [], 'trip_state': state, 'itinerary': None}
+    if not state:
+        return {**unchanged, 'answer': (
+            'نظبّطها سوا. هتقضي كام يوم في مصر؟ مين مسافر معاك، وفيه مدن أو أماكن حابب تزورها؟'
+            if arabic else 'Let’s build your trip. How many days will you spend in Egypt, '
+            'who is traveling, and which cities or places would you like to visit?')}
+    if not review and not previous_answer:
+        return {**unchanged, 'answer': (
+            'أنهي تعديل تقصد؟ قولّي التعديل أو اطلب مني أراجع الرحلة معاك. الجدول زي ما هو.'
+            if arabic else 'Which change do you mean? Tell me the edit or ask me to review the trip. '
+            'Your itinerary is unchanged.')}
+
+    language = 'ar' if arabic else 'en'
+    days = _make_plan(state, language)['days']
+    candidates = sorted(
+        (day for day in days if len(day['stops']) > 1 and not day.get('travel')
+         and day['day'] not in state['day_overrides']),
+        key=lambda day: -day['estimated_activity_minutes'],
+    )
+    for day in candidates:
+        number = day['day']
+        try:
+            updated, itinerary = _preview_day_edit(
+                state, number, {'max_stops': 1, 'family_friendly': state['family']}, language,
+            )
+        except ValueError:
+            continue
+        stops = itinerary['days'][number - 1]['stops']
+        if not stops:
+            continue
+        place = stops[0]['place']
+        if review:
+            return {**unchanged, 'answer': _day_review_question(day, place, request.language)}
+        if previous_answer in (_day_review_question(day, place, 'Arabic'),
+                               _day_review_question(day, place, 'English')):
+            return {'answer': _single_activity_answer(number, place, state['family'], request.language),
+                    'mode': 'local-planner', 'sources': itinerary['sources'],
+                    'trip_state': updated, 'itinerary': itinerary}
+        break
+    return {**unchanged, 'answer': (
+        'تحب أراجع يوم معيّن معاك، ولا عندك تفضيل للأنشطة أو توزيع الأيام؟ الجدول زي ما هو.'
+        if arabic else 'Would you like to review a specific day, adjust the activities, or revisit '
+        'the city split? Your itinerary is unchanged.')}
+
+
 def _explain_day(state: dict, day_number: int, language: str) -> dict:
     """Answer a day follow-up from the validated itinerary instead of generic RAG."""
     if day_number < 1 or day_number > state['days']:
@@ -1228,16 +1322,20 @@ def _make_plan(state: dict, lang: str):
                        and (not preference['family_friendly'] or place['family_friendly'])]
         allowance = {'relaxed': 240, 'balanced': 360, 'packed': 450}[state['pace']]
         allowance -= day['travel']['minutes'] if day.get('travel') else 0
-        if preference['family_friendly'] or state['family']:
+        family_day = preference['family_friendly'] or state['family']
+        if family_day:
             allowance -= max(45, family_rest)  # a visible rest allowance, not predicted transport
         chosen = next((place for place in candidates if place['visit_minutes'] <= allowance), None)
         day['stops'] = ([{'place': chosen, 'suggested_visit_minutes': chosen['visit_minutes'],
-                          'matched': [], 'why': 'Family-friendly, single-activity day'}] if chosen else [])
+                          'matched': [], 'why': 'Family-friendly, single-activity day' if family_day else 'Single-activity day'}]
+                        if chosen else [])
         day['estimated_activity_minutes'] = chosen['visit_minutes'] if chosen else 0
-        day['rest_minutes'] = max(45, family_rest) if chosen and (preference['family_friendly'] or state['family']) else 0
+        day['rest_minutes'] = max(45, family_rest) if chosen and family_day else 0
         day['activity_ideas'] = [] if chosen else day.get('activity_ideas', [])
-        day['note'] = ('One family-friendly visit with a rest period.' if lang == 'en' else
-                       'زيارة واحدة مناسبة للأطفال مع وقت راحة.') if chosen else day.get('note')
+        if chosen:
+            notes = ('One family-friendly visit with a rest period.', 'زيارة واحدة مناسبة للأطفال مع وقت راحة.') if family_day else (
+                'One scheduled visit.', 'زيارة واحدة مجدولة.')
+            day['note'] = notes[0] if lang == 'en' else notes[1]
     swimming = state.get('swimming_days', 0)
     if swimming:
         usable = [d for d in days if d['phase_kind'] == 'beach' and not d.get('travel')
@@ -1399,6 +1497,8 @@ def _consult_travel_core(request):
         safety = special_reply(message, request.language, request.history)
         if safety:
             return {**safety, 'itinerary': None, 'trip_state': state}
+    if (review_reply := _trip_review_reply(request, message, state)) is not None:
+        return review_reply
     if state:
         if (day_increase := _city_increase_followup(request, message, state, available)) is not None:
             return day_increase
@@ -1466,11 +1566,7 @@ def _consult_travel_core(request):
                                'No suitable visit fits this day with its transfer and rest time; the trip is unchanged.'),
                     'mode': 'needs-clarification', 'sources': [], 'trip_state': state, 'itinerary': None}
         place = edited['stops'][0]['place']
-        answer = (f'عدّلت اليوم {edited_day} إلى نشاط واحد مناسب للأطفال: {place["name_ar"]}، مع وقت راحة. باقي الأيام والمدن كما هي.'
-                  if request.language == 'Arabic' and family_day else
-                  f'عدّلت اليوم {edited_day} إلى نشاط واحد: {place["name_ar"]}. باقي الأيام والمدن كما هي.'
-                  if request.language == 'Arabic' else
-                  f'I changed Day {edited_day} to one {"family-friendly " if family_day else ""}activity: {place["name"]}. Other days and cities are unchanged.')
+        answer = _single_activity_answer(edited_day, place, family_day, request.language)
         return {'answer': answer, 'mode': 'local-planner', 'sources': itinerary['sources'],
                 'trip_state': updated, 'itinerary': itinerary}
     if state and (requested_day := _requested_day(message)) is not None:
