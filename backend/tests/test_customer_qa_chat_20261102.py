@@ -229,3 +229,19 @@ def test_bilingual_relative_duration_matrix(days, template):
 def test_no_accidental_increment(message):
     from app.travel_agent import _relative_trip_extension
     assert _relative_trip_extension(message) is None
+
+
+@pytest.mark.parametrize('message,slug', [
+    ('What are the exact opening hours and ticket prices for Karnak tomorrow for two foreign adults and a child aged 6?', 'KarnakTemple'),
+    ('سعر تذاكر معبد الأقصر بكرة كام؟', 'LuxorTemple'),
+    ('What is the entry fee for the Valley of the Kings?', 'ValleyOfKings'),
+    ('What are the opening hours at Abu Simbel?', 'AbuSimbel'),
+    ('تذاكر أهرامات الجيزة بكام؟', 'Pyramids'),
+])
+def test_tourist_ticket_question_links_to_right_site_without_edit(client, message, slug):
+    plan = ask(client, 'رحلة ٧ أيام: ٣ أيام في القاهرة، ويومين الأقصر، ويومين الغردقة')
+    response = ask(client, message, plan['trip_state'])
+    assert response['trip_state'] == plan['trip_state']
+    assert response['itinerary'] is None
+    assert '[1]' in response['answer']
+    assert response['sources'][0]['url'].endswith('egymonuments.com/details/' + slug)

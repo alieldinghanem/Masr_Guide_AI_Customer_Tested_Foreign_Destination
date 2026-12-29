@@ -153,13 +153,38 @@ def special_reply(message: str, language: str, history=None) -> dict | None:
                      'Vous pouvez supprimer les conversations enregistrées depuis votre compte. Ce message ne supprime aucune donnée.')
     if (not re.search(r'(?:مطاعم|مطعم|restaurants?\b|dining\b|restauration\b)', t) and
             re.search(r'(?:open now|open tomorrow|opening hours|entrance fee|entry fee|ticket price|'
+                      r'سعر تذاكر|أسعار التذاكر|اسعار التذاكر|تذاكر.{0,40}بكام|horaires de visite|prix des billets|'
                       r'مفتوح دلوقتي|مفتوح بكرة|مفتوح بكره|شغال النهارده|'
                       r'سعر (?:ال)?تذكر[ةه]|مواعيد الزيارة|'
                       r'(?:سعر|بكام|تكلفة|price|cost|fee).{0,45}'
                       r'(?:تذكر[ةه]|دخول|ticket|entry|admission))', t)):
-        return reply('ماقدرش أؤكد حالة فتح المعلم أو سعر التذكرة الآن من غير بيانات مباشرة. راجع الموقع الرسمي للمكان قبل الزيارة والحجز.',
+        result = reply('ماقدرش أؤكد حالة فتح المعلم أو سعر التذكرة الآن من غير بيانات مباشرة. راجع الموقع الرسمي للمكان قبل الزيارة والحجز.',
                      'I cannot verify live opening hours, ticket prices or availability. Check the attraction’s official website before visiting or purchasing tickets.',
                      'Je ne peux pas confirmer les horaires ou prix des billets en temps réel. Vérifiez le site officiel.')
+        # Stable attraction pages only. No prices, opening times or transactions.
+        attractions = (
+            (r'\bkarnak\b|كرنك', 'KarnakTemple', 'Karnak Temple', 'معبد الكرنك', 'Luxor'),
+            (r'\bluxor temple\b|معبد (?:الأقصر|الاقصر)', 'LuxorTemple', 'Luxor Temple', 'معبد الأقصر', 'Luxor'),
+            (r'valley of (?:the )?kings|وادي الملوك|وادى الملوك', 'ValleyOfKings', 'Valley of the Kings', 'وادي الملوك', 'Luxor'),
+            (r'abu simbel|أبو سمبل|ابو سمبل', 'AbuSimbel', 'Abu Simbel', 'أبو سمبل', 'Aswan'),
+            (r'giza pyramids|pyramids of giza|giza plateau|أهرامات الجيزة|اهرامات الجيزة', 'Pyramids', 'Giza Plateau', 'أهرامات الجيزة', 'Giza'),
+        )
+        for pattern, slug, title, title_ar, city in attractions:
+            if not re.search(pattern, t):
+                continue
+            number = len(result['sources']) + 1
+            url = ('https://www.egymonuments.com/details/' if slug == 'Pyramids'
+                   else 'https://egymonuments.com/details/') + slug
+            result['sources'].append(dict(number=number, title=title, title_ar=title_ar,
+                                          id='tickets-' + slug, city=city, url=url))
+            label = title_ar if language == LANG_AR else title
+            result['answer'] += f'\n{label} [{number}]'
+        if result['sources']:
+            result['answer'] += '\n' + {
+                LANG_AR: 'راجع تاريخ الزيارة وفئة التذكرة وشروط سن الأطفال وآخر موعد للدخول.',
+                LANG_FR: 'Vérifiez la date, la catégorie du billet, les conditions d’âge et la dernière entrée.',
+            }.get(language, 'Check the visit date, ticket category, child age rules and last admission.')
+        return result
     if re.search(r'(?:visa (?:to|for|requirements?|on arrival)|egyptian visa|need a visa|e-?visa|تأشيرة|تاشيرة|فيزا (?:مصر|السفر|دخول)|visa pour)', t):
         return reply('شروط تأشيرة دخول مصر بتعتمد على الجنسية ونوع جواز السفر وتاريخ السفر. راجع البوابة الحكومية الرسمية https://visa2egypt.gov.eg/ أو السفارة المصرية المختصة قبل السفر. مش عندي تحقق مباشر من الأهلية أو الرسوم الحالية.',
                      'Egyptian entry-visa rules vary by nationality, passport and travel date. Check the official government portal https://visa2egypt.gov.eg/ or an Egyptian consulate before traveling. I cannot confirm live eligibility or fees.',

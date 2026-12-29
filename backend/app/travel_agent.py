@@ -1212,6 +1212,7 @@ def consult_travel(request):
     service_question = bool(re.search(
         r'(?:فنادق|فندق|إقامة|اقامة|مطار|مواصلات|تاكسي|مطعم|مطاعم|'
         r'\bhotels?\b|\bairports?\b|\brestaurants?\b|'
+        r'\btickets?\b|opening hours|تذاكر|تذكرة|سعر الدخول|مواعيد الزيارة|'
         r'\btransport\b|\btaxi\b|\btransfer\b)', lowered))
     explicit_edit = (any(x in lowered for x in _EDIT if x not in ('معايا', 'budget', 'ميزانيتي'))
                      or bool(state and re.search(r'\b(?:increase|extend)\b[^\n.!?]{0,55}?\d{1,2}\s*days?\b', lowered)))
