@@ -278,12 +278,15 @@ def total_days(message: str) -> int | None:
 def _relative_trip_extension(message: str) -> int | None:
     """Return an explicitly requested increase to the total trip duration."""
     t = _digits(message)
-    total_phrase = r'(?:إجمالي\s+(?:مدة\s+)?الرحلة|اجمالي\s+(?:مدة\s+)?الرحلة|مدة\s+الرحلة|الرحلة\s+كلها|whole\s+trip|entire\s+trip|total\s+(?:trip\s+)?duration)'
+    # Absolute durations must never be treated as an increment.
+    if re.search(r'(?:\bto\b|إلى|الى|(?<!\w)لـ?)\s*\d+\s*(?:days?|أيام|ايام|يوم)', t):
+        return None
+    total_phrase = r'(?:إجمالي\s+(?:مدة\s+)?الرحلة|اجمالي\s+(?:مدة\s+)?الرحلة|مدة\s+الرحلة|الرحلة\s+كلها|whole\s+trip|entire\s+trip|total\s+(?:trip\s+)?duration|(?:my|our|the)\s+trip\s+by)'
     additive = r'(?:زود|زيد|مدد|اضف|زيادة|extend|increase|add)'
     if not (re.search(total_phrase, t, flags=re.I) and re.search(additive, t, flags=re.I)):
         return None
     amount = re.search(
-        r'(?:ب(?:مقدار)?\s*)?(\d{1,2})\s*(?:days?|يوم|أيام|ايام)', t, flags=re.I)
+        r'(?<!\d)(?:ب(?:مقدار)?\s*)?(\d{1,2})\s*(?:days?|يوم|أيام|ايام)', t, flags=re.I)
     if amount:
         return int(amount.group(1))
     if re.search(r'(?:يوم\s+واحد|one\s+(?:more\s+)?day|an?\s+extra\s+day)', t, flags=re.I):
@@ -300,7 +303,9 @@ def _extension_city_from_context(request, message: str, state: dict, available: 
     # candidates to receive the extra days. Never count them as targets.
     target_clause = re.split(r'\bwithout\b|\band\s+keep\b|من\s+غير|بدون|وخلي\s+(?:أيام\s+|ايام\s+)?(?=ال)',
                              message, maxsplit=1, flags=re.I)[0]
-    current = [city for city in mentioned_cities(target_clause, available) if city in present]
+    current = list(mentioned_cities(target_clause, available))
+    if any(city not in present for city in current):
+        return None
     if len(current) == 1:
         return current[0]
     if len(current) > 1:
@@ -308,11 +313,15 @@ def _extension_city_from_context(request, message: str, state: dict, available: 
     for turn in reversed(request.history):
         if turn.role != 'user':
             continue
-        prior = [city for city in mentioned_cities(turn.content, available) if city in present]
-        if len(prior) == 1 and re.search(
-                r'(?:\b(?:add|increase|extend)\b|زود|زيد|ضيف|اضف)',
+        # Only the most recent user turn can supply a missing destination.
+        prior = list(mentioned_cities(turn.content, available))
+        if len(prior) == 1 and prior[0] in present and re.search(
+                r'(?:\b(?:add|increase|extend)\b|زود|زيد|ضيف|اضف|أضف|one more day|another day|extra day|يوم كمان|يوم زيادة)',
                 _digits(turn.content), flags=re.I):
+            if mentioned_cities(message, available):
+                return None
             return prior[0]
+        break
     return None
 
 
@@ -936,21 +945,12 @@ def _apply_edit(state, message, cities, hint, available):
         for phase in updated['phases']:
             if old in phase['cities']:
                 phase['cities'] = list(dict.fromkeys(new if c == old else c for c in phase['cities']))
-    requested_day_city = _valid_city(hint.get('extra_day_city'), available)
-    if not requested_day_city and re.search(r'(one more day|another day|extra day|يوم زيادة|يوم كمان|زود يوم|ضيف يوم)', message.lower()):
-        requested_day_city = next((c for c in cities if any(c in p['cities'] for p in updated['phases'])), None)
     if re.search(r'(?:\b(?:add|include)\b|ضيف|اضف|أضف)\s+', message.lower()) and not re.search(r'(?:one more day|another day|extra day|يوم زيادة|يوم كمان|زود يوم|ضيف يوم)', message.lower()):
         extra = [city for city in cities if not any(city in phase['cities'] for phase in updated['phases'])]
         for city in extra:
             phase = next((p for p in updated['phases'] if p['kind'] != 'beach'), updated['phases'][0])
             if len(phase['cities']) < 5 and phase['days'] > len(phase['cities']):
                 phase['cities'].append(city)
-    if requested_day_city and len(updated['phases']) > 1:
-        receiver = next((i for i, p in enumerate(updated['phases']) if requested_day_city in p['cities']), None)
-        donor = next((i for i, p in enumerate(updated['phases']) if i != receiver and p['days'] > len(p['cities'])), None)
-        if receiver is not None and donor is not None:
-            updated['phases'][receiver]['days'] += 1
-            updated['phases'][donor]['days'] -= 1
     planned_after = {city for phase in updated['phases'] for city in phase['cities']}
     updated['lighter_cities'] = [city for city in updated.get('lighter_cities', []) if city in planned_after]
     return updated
@@ -1257,7 +1257,10 @@ def consult_travel(request):
     family_update = bool(re.search(
         r'(?:with (?:two|2) (?:kids|children)|(?:مع |عندي |معايا )?(?:طفلين|طفلان)|'
         r'عيلة|عائلة|family|kids?|children)', lowered))
-    is_edit = bool(state and (edit_words or
+    extra_stay = bool(state and cities and re.search(
+        r'\b(?:one more|another|an? extra|two more|two extra) days?\b|يوم(?:ين)?\s+(?:كمان|زيادة)',
+        lowered))
+    is_edit = bool(state and (edit_words or extra_stay or
                            _lighter_city_request(message, state, available) or
                            _interest_edit(state, message, available) or _pace_edit(state, message, available) or
                            ((budget_value is not None or budget_usd_value is not None or family_update) and not service_question) or
@@ -1398,6 +1401,12 @@ def consult_travel(request):
                     'trip_state': checked.model_dump(), 'itinerary': itinerary})
         extension_amount = _relative_trip_extension(message)
         if extension_amount is not None:
+            if extension_amount < 1 or state['days'] + extension_amount > 30:
+                answer = ('الخطة لم تتغير. اختار زيادة تخلي إجمالي الرحلة بين يوم و30 يوم.'
+                          if request.language == 'Arabic' else
+                          'Your plan is unchanged. Choose a positive increase that keeps the trip within 30 days.')
+                return {'answer': answer, 'mode': 'needs-clarification', 'sources': [],
+                        'trip_state': state, 'itinerary': None}
             extension_city = _extension_city_from_context(request, message, state, available)
             extended = _apply_relative_extension(state, extension_amount, extension_city)
             if extended is None:
@@ -1434,7 +1443,7 @@ def consult_travel(request):
             r'[^\n.!؟]{0,55}?(?:\d{1,2}\s*(?:days?|يوم|أيام|ايام)|'
             r'one\s+more\s+day|another\s+day|extra\s+day|يوم(?:\s+(?:واحد|زيادة|كمان))?)',
             _digits(message).lower(), flags=re.I)
-        if transfer is None and ambiguous_city_increase and cities:
+        if transfer is None and (ambiguous_city_increase or extra_stay) and cities:
             return {
                 'answer': (
                     'لم أغيّر توزيع أيام رحلتك. هل تريد زيادة إجمالي مدة الرحلة، '

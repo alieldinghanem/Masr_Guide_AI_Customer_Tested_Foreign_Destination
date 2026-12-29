@@ -180,3 +180,52 @@ def test_cairo_extension_through_real_clarification(client):
     assert allocations(edited) == {'Cairo': 4, 'Luxor': 2, 'Sharm El Sheikh': 2}
     assert edited['trip_state']['days'] == 8
     assert edited['trip_state']['budget_usd'] == plan['trip_state']['budget_usd'] == 3000
+
+
+@pytest.mark.parametrize('prompt', [
+    'زود إجمالي مدة الرحلة يوم واحد في أسوان',
+    'زود إجمالي مدة الرحلة يوم واحد من غير ما تقلل أيام القاهرة',
+    'زود إجمالي مدة الرحلة ٢٤ يوم في القاهرة',
+    'يوم كمان في القاهرة',
+    'Another day in Cairo please',
+])
+def test_unclear_or_invalid_extension_never_moves_stays(client, prompt):
+    original = ask(client, 'رحلة ٧ أيام: ٣ أيام في القاهرة، ويومين الأقصر، ويومين الغردقة')
+    response = ask_with_history(client, prompt, original['trip_state'], [
+        {'role': 'user', 'content': 'زود يوم للقاهرة'},
+        {'role': 'assistant', 'content': 'هل تريد زيادة المدة؟'}])
+    assert response['trip_state'] == original['trip_state']
+    assert response['mode'] == 'needs-clarification'
+
+
+def test_old_city_must_not_leak_into_unrelated_extension(client):
+    plan = ask(client, 'رحلة ٧ أيام: ٣ أيام في القاهرة، ويومين الأقصر، ويومين الغردقة')
+    response = ask_with_history(client, 'زود إجمالي مدة الرحلة يوم واحد', plan['trip_state'], [
+        {'role': 'user', 'content': 'زود يوم للقاهرة'},
+        {'role': 'assistant', 'content': 'هل تريد زيادة المدة؟'},
+        {'role': 'user', 'content': 'فين أشتري تذاكر معبد الكرنك؟'},
+        {'role': 'assistant', 'content': 'راجع موقع التذاكر الرسمي.'}])
+    assert response['mode'] == 'needs-clarification'
+    assert response['trip_state'] == plan['trip_state']
+
+
+@pytest.mark.parametrize('days', range(1, 31))
+@pytest.mark.parametrize('template', [
+    'Extend my trip by {} days', 'Increase the total duration by {} days',
+    'Extend the whole trip by {} days', 'زود إجمالي مدة الرحلة {} يوم',
+    'مدد الرحلة كلها {} أيام', 'زود مدة الرحلة {} يوم',
+])
+def test_bilingual_relative_duration_matrix(days, template):
+    from app.travel_agent import _relative_trip_extension
+    for alphabet in ('0123456789', '٠١٢٣٤٥٦٧٨٩', '۰۱۲۳۴۵۶۷۸۹'):
+        number = str(days).translate(str.maketrans('0123456789', alphabet))
+        assert _relative_trip_extension(template.format(number)) == days
+
+
+@pytest.mark.parametrize('message', [
+    'Extend the whole trip to 8 days', 'زود مدة الرحلة إلى ٨ أيام',
+    'زود إجمالي مدة الرحلة لـ ٨ أيام', 'Extend the whole trip by 101 days',
+])
+def test_no_accidental_increment(message):
+    from app.travel_agent import _relative_trip_extension
+    assert _relative_trip_extension(message) is None
