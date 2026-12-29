@@ -245,3 +245,30 @@ def test_tourist_ticket_question_links_to_right_site_without_edit(client, messag
     assert response['itinerary'] is None
     assert '[1]' in response['answer']
     assert response['sources'][0]['url'].endswith('egymonuments.com/details/' + slug)
+
+
+def test_provider_failure_keeps_current_trip_available(client, monkeypatch):
+    from fastapi import HTTPException
+    from app import travel_agent
+    plan = ask(client, 'رحلة ٧ أيام: ٣ أيام في القاهرة، ويومين الأقصر، ويومين الغردقة')
+
+    def unavailable(*args, **kwargs):
+        raise HTTPException(status_code=502, detail='simulated provider outage')
+
+    monkeypatch.setattr(travel_agent, 'answer_chat', unavailable)
+    response = ask(client, 'احكي لي عن معبد الكرنك', plan['trip_state'])
+    assert response['mode'] == 'offline-fallback'
+    assert response['trip_state'] == plan['trip_state']
+    assert response['itinerary'] is None
+    assert 'محلية' in response['answer']
+
+
+def test_admission_question_does_not_invoke_trip_extractor(client, monkeypatch):
+    from app import travel_agent
+    plan = ask(client, 'رحلة ٧ أيام: ٣ أيام في القاهرة، ويومين الأقصر، ويومين الغردقة')
+    monkeypatch.setenv('AI_PROVIDER', 'gemini')
+    monkeypatch.setattr(travel_agent, 'gemini_key', lambda: 'test-only')
+    monkeypatch.setattr(travel_agent, '_extract_gemini', lambda *a, **kw: pytest.fail('unnecessary trip extraction'))
+    response = ask(client, 'Karnak opening hours and ticket prices for children?', plan['trip_state'])
+    assert response['trip_state'] == plan['trip_state']
+    assert response['sources'][0]['url'].endswith('/KarnakTemple')

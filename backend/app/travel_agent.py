@@ -1237,7 +1237,12 @@ def consult_travel(request):
         (state and not cities and total_days(message) is None and not complex_edit and
          (_interest_edit(state, message, available) or _pace_edit(state, message, available)))
     )
-    if (use_openai or use_gemini) and (state or plan_words) and not (use_gemini and locally_understood):
+    # A ticket lookup should not send a family's itinerary to an intent
+    # extractor or let an inferred "plan" action overwrite the current trip.
+    admission_query = bool(not complex_edit and not plan_words and re.search(
+        r'\btickets?\b|opening hours|entry fee|entrance fee|تذاكر|تذكرة|سعر الدخول|مواعيد الزيارة|prix des billets',
+        lowered))
+    if not admission_query and (use_openai or use_gemini) and (state or plan_words) and not (use_gemini and locally_understood):
         try:
             if use_openai:
                 hint = _extract_gemini(message, state, available, provider='openai')
@@ -1261,7 +1266,7 @@ def consult_travel(request):
     extra_stay = bool(state and cities and re.search(
         r'\b(?:one more|another|an? extra|two more|two extra) days?\b|يوم(?:ين)?\s+(?:كمان|زيادة)',
         lowered))
-    is_edit = bool(state and (edit_words or extra_stay or
+    is_edit = bool(state and not admission_query and (edit_words or extra_stay or
                            _lighter_city_request(message, state, available) or
                            _interest_edit(state, message, available) or _pace_edit(state, message, available) or
                            ((budget_value is not None or budget_usd_value is not None or family_update) and not service_question) or
