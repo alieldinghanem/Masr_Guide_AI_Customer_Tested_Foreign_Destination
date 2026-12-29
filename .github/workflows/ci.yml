@@ -158,6 +158,54 @@ jobs:
         if: failure()
         run: cat /tmp/masr_browser_server.log || true
 
+  release_image:
+    name: Release container smoke and restart
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build deployment image from this checkout
+        run: docker build -t masr-release-test .
+      - name: Verify readiness, private chat responses and recovery
+        run: |
+          set -eu
+          docker run -d --name masr-smoke -p 127.0.0.1:18080:10000 \
+            -e AI_PROVIDER=offline -e RENDER_GIT_COMMIT="$GITHUB_SHA" masr-release-test
+          trap 'docker logs --tail 30 masr-smoke; docker rm -f masr-smoke' EXIT
+          probe() {
+            for attempt in $(seq 1 45); do
+              if curl -fsS http://127.0.0.1:18080/api/ready >/dev/null; then break; fi
+              sleep 1
+            done
+            curl -fsS http://127.0.0.1:18080/api/ready | grep -q ready
+            curl -fsS http://127.0.0.1:18080/ | grep -qi '<html'
+            curl -fsS -D headers.txt http://127.0.0.1:18080/api/health | grep -q offline-preview
+            grep -iq "x-release-revision: ${GITHUB_SHA:0:12}" headers.txt
+            curl -fsS -D headers.txt -H 'Content-Type: application/json' \
+              -d '{"message":"Plan a 7-day trip to Cairo and Luxor","language":"English"}' \
+              http://127.0.0.1:18080/api/consult | python -c 'import sys,json; data=json.load(sys.stdin); assert len(data["itinerary"]["days"]) == 7'
+            grep -iq 'cache-control: no-store' headers.txt
+          }
+          probe
+          python - <<'PY'
+          import json
+          from urllib.request import Request, urlopen
+          from concurrent.futures import ThreadPoolExecutor
+          def visit(i):
+              payload = {'message': f'Plan a 7-day family trip to Cairo and Luxor. Our total budget is ${3000+i}.', 'language': 'English'}
+              request = Request('http://127.0.0.1:18080/api/consult', data=json.dumps(payload).encode(),
+                                headers={'Content-Type': 'application/json'})
+              with urlopen(request, timeout=20) as r:
+                  data = json.load(r)
+                  assert data['trip_state']['budget_usd'] == 3000+i
+                  assert len(data['itinerary']['days']) == 7
+          with ThreadPoolExecutor(max_workers=6) as pool:
+              list(pool.map(visit, range(12)))
+          print('PASS 12 isolated plans on the release image with 6 workers')
+          PY
+          docker restart masr-smoke
+          probe
+
   geo_live:
     name: Live country-language check (manual only)
     if: github.event_name == 'workflow_dispatch'

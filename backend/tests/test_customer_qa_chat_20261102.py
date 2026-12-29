@@ -285,3 +285,38 @@ def test_private_api_responses_not_cached(client, path, payload):
     assert result.headers['cache-control'] == 'no-store'
     assert result.headers['x-content-type-options'] == 'nosniff'
     assert result.headers['x-frame-options'] == 'DENY'
+
+
+def test_short_extra_day_then_extend_preserves_other_cities(client):
+    first = ask(client, 'رحلة ٧ أيام: ٣ أيام في القاهرة، ويومين الأقصر، ويومين الغردقة')
+    prompt = 'Another day in Cairo please'
+    question = ask(client, prompt, first['trip_state'])
+    assert question['mode'] == 'needs-clarification'
+    reply = ask_with_history(client, 'Extend the whole trip', first['trip_state'], [
+        {'role': 'user', 'content': prompt}, {'role': 'assistant', 'content': question['answer']}])
+    assert allocations(reply) == {'Cairo': 4, 'Luxor': 2, 'Hurghada': 2}
+
+
+@pytest.mark.parametrize('cited', [True, False])
+def test_search_request_alone_does_not_prove_live_citations(monkeypatch, cited):
+    import io
+    import json
+    from app import gemini_client as gemini
+    monkeypatch.setattr(gemini, 'gemini_key', lambda: 'test-only')
+    monkeypatch.setenv('GEMINI_MODEL', 'test-grounding')
+    monkeypatch.setenv('GEMINI_SEARCH_GROUNDING', 'true')
+    assert gemini.search_grounding_enabled()
+
+    def fake_provider(request, **kwargs):
+        assert {'google_search': {}} in json.loads(request.data)['tools']
+        page = {'web': {'uri': 'https://egymonuments.com/details/KarnakTemple', 'title': 'Karnak'}}
+        metadata = {'webSearchQueries': ['Karnak'], 'groundingChunks': [page, page] if cited else []}
+        return io.BytesIO(json.dumps({'candidates': [{
+            'content': {'parts': [{'text': 'Check the site.'}]},
+            'finishReason': 'STOP', 'groundingMetadata': metadata,
+        }]}).encode())
+
+    monkeypatch.setattr(gemini, 'urlopen', fake_provider)
+    response = gemini.generate_grounded('Karnak', 'Provide sources')
+    assert response['grounding']['grounded'] is cited
+    assert len(response['sources']) == int(cited)
