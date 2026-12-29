@@ -140,3 +140,43 @@ def test_outside_egypt_does_not_silently_replace_destination(client):
     new = ask(client, 'طب ممكن تطلعني رحلة لروما بدل مصر؟', original['trip_state'])
     assert new['mode'] == 'unsupported-destination'
     assert new['trip_state'] == original['trip_state']
+
+
+def test_family_budget_and_unaffected_stays_survive_swap(client):
+    prompt = ('Plan a 14-day trip in Egypt for two adults and two children aged 6 and 10, '
+              'including Cairo, Luxor and Hurghada. Our total budget is $3000.')
+    first = client.post('/api/consult', json={'message': prompt, 'language': 'English'})
+    assert first.status_code == 200, first.text
+    plan = first.json()
+    stays = allocations(plan)
+    assert set(stays) == {'Cairo', 'Luxor', 'Hurghada'}
+    result = client.post('/api/consult', json={
+        'message': 'Replace Hurghada with Sharm El Sheikh but keep the other city stays and budget unchanged.',
+        'language': 'English', 'trip_state': plan['trip_state'],
+        'history': [{'role': 'user', 'content': prompt},
+                    {'role': 'assistant', 'content': plan['answer'][:1500]}],
+    })
+    assert result.status_code == 200, result.text
+    edited = result.json()
+    for response in (plan, edited):
+        state = response['trip_state']
+        assert state['days'] == sum(allocations(response).values()) == 14
+        assert state['family'] is True
+        assert state['budget_usd'] == 3000
+    stays['Sharm El Sheikh'] = stays.pop('Hurghada')
+    assert allocations(edited) == stays
+
+
+def test_cairo_extension_through_real_clarification(client):
+    plan = ask(client, 'رحلة ٧ أيام: ٣ أيام في القاهرة، ويومين الأقصر، ويومين شرم الشيخ بميزانية ٣٠٠٠ دولار')
+    prompt = 'ممكن نزود يوم للقاهرة عشان أزور قلعة صلاح الدين الصبح وأتمشى في خان الخليلي بليل؟'
+    reply = ask(client, prompt, plan['trip_state'])
+    assert reply['mode'] == 'needs-clarification'
+    assert reply['trip_state'] == plan['trip_state']
+    edited = ask_with_history(
+        client, 'أنا قصدي أزوّد إجمالي مدة الرحلة يوم واحد، من غير ما نقلل باقي المدن.',
+        reply['trip_state'], [{'role': 'user', 'content': prompt},
+                              {'role': 'assistant', 'content': reply['answer'][:1500]}])
+    assert allocations(edited) == {'Cairo': 4, 'Luxor': 2, 'Sharm El Sheikh': 2}
+    assert edited['trip_state']['days'] == 8
+    assert edited['trip_state']['budget_usd'] == plan['trip_state']['budget_usd'] == 3000
