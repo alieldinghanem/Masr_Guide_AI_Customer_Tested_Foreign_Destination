@@ -280,21 +280,22 @@ def total_days(message: str) -> int | None:
 def _relative_trip_extension(message: str) -> int | None:
     """Return an explicitly requested increase to the total trip duration."""
     t = _digits(message)
-    total_phrase = r'(?:إجمالي\s+(?:مدة\s+)?الرحلة|اجمالي\s+(?:مدة\s+)?الرحلة|مدة\s+الرحلة|الرحلة\s+كلها|whole\s+trip|entire\s+trip|total\s+(?:trip\s+)?duration)'
+    # Absolute durations must never be treated as an increment.
+    if re.search(r'(?:\bto\b|إلى|الى|(?<!\w)لـ?)\s*\d+\s*(?:days?|أيام|ايام|يوم)', t):
+        return None
+    total_phrase = r'(?:إجمالي\s+(?:مدة\s+)?الرحلة|اجمالي\s+(?:مدة\s+)?الرحلة|مدة\s+الرحلة|الرحلة\s+كلها|whole\s+trip|entire\s+trip|total\s+(?:trip\s+)?duration|(?:my|our|the)\s+trip\s+by)'
     additive = r'(?:زود|زيد|مدد|اضف|زيادة|extend|increase|add)'
     if not (re.search(total_phrase, t, flags=re.I) and re.search(additive, t, flags=re.I)):
         return None
     amount = re.search(
-        r'(?:ب(?:مقدار)?\s*)?(\d{1,2})\s*(?:days?|يوم|أيام|ايام)', t, flags=re.I)
+        r'(?<!\d)(?:ب(?:مقدار)?\s*)?(\d{1,2})\s*(?:days?|يوم|أيام|ايام)', t, flags=re.I)
     if amount:
         return int(amount.group(1))
     if re.search(r'(?:يوم\s+واحد|one\s+(?:more\s+)?day|an?\s+extra\s+day)', t, flags=re.I):
         return 1
     if re.search(r'(?:يومين|يومان|two\s+(?:more\s+)?days)', t, flags=re.I):
         return 2
-    # In Arabic, "زود إجمالي الرحلة يوم للإسكندرية" already states an
-    # unambiguous one-day increase; "واحد" is optional in ordinary speech.
-    if re.search(r'(?<!\w)يوم(?!\w)', t):
+    if re.search(r'(?<!\w)يوم(?!\w)', t) and not re.search(r'\d', t):
         return 1
     return None
 
@@ -306,7 +307,9 @@ def _extension_city_from_context(request, message: str, state: dict, available: 
     # candidates to receive the extra days. Never count them as targets.
     target_clause = re.split(r'\bwithout\b|\band\s+keep\b|من\s+غير|بدون|وخلي\s+(?:أيام\s+|ايام\s+)?(?=ال)',
                              message, maxsplit=1, flags=re.I)[0]
-    current = [city for city in mentioned_cities(target_clause, available) if city in present]
+    current = list(mentioned_cities(target_clause, available))
+    if any(city not in present for city in current):
+        return None
     if len(current) == 1:
         return current[0]
     if len(current) > 1:
@@ -314,11 +317,15 @@ def _extension_city_from_context(request, message: str, state: dict, available: 
     for turn in reversed(request.history):
         if turn.role != 'user':
             continue
-        prior = [city for city in mentioned_cities(turn.content, available) if city in present]
-        if len(prior) == 1 and re.search(
-                r'(?:\b(?:add|increase|extend)\b|زود|زيد|ضيف|اضف)',
+        # Only the most recent user turn can supply a missing destination.
+        prior = list(mentioned_cities(turn.content, available))
+        if len(prior) == 1 and prior[0] in present and re.search(
+                r'(?:\b(?:add|increase|extend)\b|زود|زيد|ضيف|اضف|أضف|one more day|another day|extra day|يوم كمان|يوم زيادة)',
                 _digits(turn.content), flags=re.I):
+            if mentioned_cities(message, available):
+                return None
             return prior[0]
+        break
     return None
 
 
@@ -374,6 +381,8 @@ def _pending_city_increase(history) -> tuple[int, str] | None:
     # Only recover an amount and destination literally stated in the previous
     # user turn. Full matches exclude negation, conditions, and mixed edits.
     prior = _digits(re.sub(r'[\u064b-\u065f\u0670]', '', previous.content)).strip(' .!؟?')
+    prior = re.sub(r'^(?:another|one more|an extra) day (in|for|to) (.+?)(?: please)?$', r'add one day \1 \2', prior)
+    prior = re.sub(r'^يوم (?:كمان|زيادة) في (.+)$', r'زود يوم في \1', prior)
     english_counts = dict(zip(
         ('one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'),
         range(1, 11),
@@ -1594,7 +1603,12 @@ def _consult_travel_core(request):
         (state and not cities and total_days(message) is None and not complex_edit and
          (_interest_edit(state, message, available) or _pace_edit(state, message, available)))
     )
-    if (use_openai or use_gemini) and (state or plan_words) and not (use_gemini and locally_understood):
+    # A ticket lookup should not send a family's itinerary to an intent
+    # extractor or let an inferred "plan" action overwrite the current trip.
+    admission_query = bool(not complex_edit and not plan_words and re.search(
+        r'\btickets?\b|opening hours|entry fee|entrance fee|تذاكر|تذكرة|سعر الدخول|مواعيد الزيارة|prix des billets',
+        lowered))
+    if not admission_query and (use_openai or use_gemini) and (state or plan_words) and not (use_gemini and locally_understood):
         try:
             if use_openai:
                 hint = _extract_gemini(message, state, available, provider='openai')
@@ -1615,7 +1629,10 @@ def _consult_travel_core(request):
     family_update = bool(re.search(
         r'(?:with (?:two|2) (?:kids|children)|(?:مع |عندي |معايا )?(?:طفلين|طفلان)|'
         r'عيلة|عائلة|family|kids?|children)', lowered))
-    is_edit = bool(state and (edit_words or
+    extra_stay = bool(state and cities and re.search(
+        r'\b(?:one more|another|an? extra|two more|two extra) days?\b|يوم(?:ين)?\s+(?:كمان|زيادة)',
+        lowered))
+    is_edit = bool(state and not admission_query and (edit_words or extra_stay or
                            _lighter_city_request(message, state, available) or
                            _interest_edit(state, message, available) or _pace_edit(state, message, available) or
                            ((budget_value is not None or budget_usd_value is not None or family_update) and not service_question) or
@@ -1770,7 +1787,7 @@ def _consult_travel_core(request):
             r'\b(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:(?:more|extra)\s+)?days?\b|'
             r'\b(?:another|extra)\s+day\b|\b(?:يومين|يومان|يوم)\b)',
             _digits(message).lower(), flags=re.I)
-        if transfer is None and ambiguous_city_increase and not service_question:
+        if transfer is None and (ambiguous_city_increase or extra_stay) and not service_question:
             return {
                 'answer': _CITY_INCREASE_QUESTION.get(request.language, _CITY_INCREASE_QUESTION['English']),
                 'mode': 'needs-clarification', 'sources': [],

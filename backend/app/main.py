@@ -137,8 +137,13 @@ async def protect_sensitive_endpoints(request: Request, call_next):
                             content={'detail': 'Too many requests. Please try again later.'},
                             headers={'Retry-After': str(denied), 'Cache-Control': 'no-store'})
     response = await call_next(request)
-    if request.url.path.startswith(('/api/auth/', '/api/my/', '/api/admin/', '/api/ratings', '/api/community/')):
+    if (request.url.path.startswith('/api/') and
+            (request.method not in ('GET', 'HEAD') or request.headers.get('authorization')
+             or request.url.path.startswith(('/api/auth/', '/api/my/', '/api/admin/', '/api/ratings', '/api/community/')))):
         response.headers['Cache-Control'] = 'no-store'
+    revision = os.getenv('RENDER_GIT_COMMIT', '')
+    if request.url.path == '/api/health' and re.fullmatch('[a-f0-9]{40}', revision):
+        response.headers['X-Release-Revision'] = revision[:12]
     response.headers.setdefault('X-Content-Type-Options', 'nosniff')
     response.headers.setdefault('X-Frame-Options', 'DENY')
     response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
