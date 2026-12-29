@@ -112,7 +112,7 @@ jobs:
       - name: Start integrated production-style FastAPI server
         run: |
           cd backend
-          ADMIN_API_TOKEN=isolated-ci-community-staff-token GEMINI_API_KEY= OPENAI_API_KEY= DATABASE_PATH=${{ runner.temp }}/masr_catalog.sqlite3 MASR_USER_DB=${{ runner.temp }}/masr_accounts.sqlite3 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 > /tmp/masr_browser_server.log 2>&1 &
+          CHAT_RATE_LIMIT_PER_MINUTE=250 ADMIN_API_TOKEN=isolated-ci-community-staff-token GEMINI_API_KEY= OPENAI_API_KEY= DATABASE_PATH=${{ runner.temp }}/masr_catalog.sqlite3 MASR_USER_DB=${{ runner.temp }}/masr_accounts.sqlite3 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 > /tmp/masr_browser_server.log 2>&1 &
           echo $! > /tmp/masr_browser_server.pid
           for i in $(seq 1 35); do
             if curl -fsS http://127.0.0.1:8000/api/ready >/dev/null; then exit 0; fi
@@ -124,6 +124,36 @@ jobs:
         env:
           FRONTEND_URL: http://127.0.0.1:8000
         run: python scripts/qa_browser_e2e.py
+      - name: Local-only concurrent tourist journeys without external AI
+        run: |
+          python - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor
+          from time import perf_counter
+          from statistics import median, quantiles
+          import httpx
+
+          def visitor(i):
+              start = perf_counter()
+              budget = 3000 + i
+              with httpx.Client(base_url='http://127.0.0.1:8000', trust_env=False, timeout=20) as client:
+                  state = None
+                  for message in [
+                      f'Plan a 14-day family trip to Egypt with Cairo, Luxor, and Hurghada. Our total budget is ${budget}.',
+                      'Replace Hurghada with Sharm El Sheikh and keep the same duration.',
+                  ]:
+                      response = client.post('/api/consult', json=dict(message=message, language='English', trip_state=state))
+                      data = response.raise_for_status().json()
+                      state = data['trip_state']
+                      assert state['days'] == 14 and state['budget_usd'] == budget and state['family']
+                      assert len(data['itinerary']['days']) == 14
+                  cities = {d['city'] for d in data['itinerary']['days']}
+                  assert 'Sharm El Sheikh' in cities and 'Hurghada' not in cities
+              return perf_counter() - start
+
+          with ThreadPoolExecutor(max_workers=8) as pool:
+              times = list(pool.map(visitor, range(40)))
+          print(f'40 journeys, 80 requests, 8 workers, median={median(times):.3f}s p95={quantiles(times, n=20, method="inclusive")[18]:.3f}s')
+          PY
       - name: Show server error log on failure
         if: failure()
         run: cat /tmp/masr_browser_server.log || true

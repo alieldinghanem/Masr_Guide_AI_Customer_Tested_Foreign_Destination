@@ -523,11 +523,44 @@ def test_community_posts(browser, label, width, height):
         context.close()
 
 
+def test_mobile_trip_edits(browser):
+    """Verify real API responses and the visible dialogue at narrow widths."""
+    for lang, width, messages in [
+        ('ar', 360, [
+            ('رحلة ٧ أيام: ٣ أيام في القاهرة، ويومين الأقصر، ويومين الغردقة', 7, 'القاهرة'),
+            ('زود يوم للقاهرة', 7, 'إجمالي'),
+            ('زود إجمالي مدة الرحلة يوم واحد', 8, 'القاهرة')]),
+        ('en', 375, [
+            ('Plan a 14-day family trip to Egypt with Cairo, Luxor, and Hurghada.', 14, 'Hurghada'),
+            ('Replace Hurghada with Sharm El Sheikh and keep the same duration.', 14, 'Sharm')]),
+    ]:
+        context = browser.new_context(viewport={'width': width, 'height': 780}, has_touch=True)
+        try:
+            context.add_init_script(f"localStorage.setItem('masr-guide-lang', '{lang}')")
+            page = context.new_page()
+            page.goto(f'{URL}/#/guide', wait_until='domcontentloaded')
+            for index, (message, duration, token) in enumerate(messages, 1):
+                prompt = page.get_by_role('textbox', name='اسأل المرشد السياحي' if lang == 'ar' else 'Ask the tour guide')
+                prompt.fill(message)
+                with page.expect_response(lambda r: r.url.endswith('/api/consult') and r.request.method == 'POST') as result:
+                    page.get_by_role('button', name='إرسال' if lang == 'ar' else 'Send message', exact=True).click()
+                assert result.value.ok, result.value.status
+                data = result.value.json()
+                assert data['trip_state']['days'] == duration, data['answer']
+                expect(page.locator('.msg.assistant')).to_have_count(index)
+                expect(page.locator('.msg.assistant').last).to_contain_text(token)
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1')
+            print(f'PASS mobile tourist conversation {lang} at {width}px')
+        finally:
+            context.close()
+
+
 def run():
     with sync_playwright() as p:
         exe = os.getenv('BROWSER_EXECUTABLE') or shutil.which('chromium') or shutil.which('google-chrome')
         browser = p.chromium.launch(headless=True, args=['--no-sandbox'], **({'executable_path':exe} if exe else {}))
         try:
+            test_mobile_trip_edits(browser)
             test_country_language(browser)
             test_demo(browser)
             test_mobile_photo_layout(browser)
