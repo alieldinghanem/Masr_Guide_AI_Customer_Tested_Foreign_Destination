@@ -41,6 +41,17 @@ def status():
 def setup():
     with closing(_connect()) as db:
         db.executescript('''
+            CREATE TABLE IF NOT EXISTS travel_groups (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, about TEXT NOT NULL,
+                visibility TEXT NOT NULL, creator TEXT NOT NULL, invite TEXT UNIQUE NOT NULL);
+            CREATE TABLE IF NOT EXISTS travel_members (
+                gid TEXT REFERENCES travel_groups(id) ON DELETE CASCADE,
+                person TEXT NOT NULL, badge TEXT UNIQUE NOT NULL, status TEXT NOT NULL,
+                PRIMARY KEY(gid,person));
+            CREATE TABLE IF NOT EXISTS travel_messages (
+                id TEXT PRIMARY KEY, gid TEXT REFERENCES travel_groups(id) ON DELETE CASCADE,
+                person TEXT NOT NULL, body TEXT NOT NULL, stamp TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS group_timeline ON travel_messages(gid,stamp);
             CREATE TABLE IF NOT EXISTS community_posts (
                 id TEXT PRIMARY KEY, author_hash TEXT NOT NULL, body TEXT NOT NULL,
                 topic TEXT NOT NULL, target_id TEXT, search_text TEXT NOT NULL,
@@ -363,14 +374,156 @@ def delete_account_content(user_id):
             db.execute('DELETE FROM community_posts WHERE author_hash=?', (author,))
             db.execute('DELETE FROM community_replies WHERE author_hash=?', (author,))
             db.execute('DELETE FROM community_likes WHERE author_hash=?', (author,))
+            db.execute('DELETE FROM travel_messages WHERE person=?', (author,))
+            db.execute('DELETE FROM travel_members WHERE person=?', (author,))
+            db.execute('DELETE FROM travel_groups WHERE creator=?', (author,))
 
 
 def export_account_content(user_id):
     author = _account_hash(user_id)
     with closing(_connect()) as db:
+        memberships = db.execute("""SELECT g.name,g.visibility,m.status FROM travel_members m
+            JOIN travel_groups g ON g.id=m.gid WHERE m.person=?""", (author,)).fetchall()
+        messages = db.execute('SELECT gid,body,stamp FROM travel_messages WHERE person=?', (author,)).fetchall()
         posts = db.execute('SELECT id,body,topic,target_id,created_at,updated_at,state FROM community_posts WHERE author_hash=?', (author,)).fetchall()
         replies = db.execute('SELECT id,post_id,body,created_at,updated_at,state FROM community_replies WHERE author_hash=?', (author,)).fetchall()
         likes = db.execute('SELECT post_id FROM community_likes WHERE author_hash=?', (author,)).fetchall()
         reports = db.execute('SELECT kind,content_id,reason,status,created_at FROM community_content_reports WHERE reporter_hash=?', (author,)).fetchall()
-    return {'posts': [dict(row) for row in posts], 'replies': [dict(row) for row in replies],
+    return {'groups': [dict(row) for row in memberships], 'group_posts': [dict(row) for row in messages],
+            'posts': [dict(row) for row in posts], 'replies': [dict(row) for row in replies],
             'liked_post_ids': [row['post_id'] for row in likes], 'reports': [dict(row) for row in reports]}
+
+
+class GroupInput(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    name: str = Field(min_length=3, max_length=60)
+    about: str = Field(min_length=5, max_length=300)
+    visibility: str = Field(pattern='^(public|private|invite)$')
+
+    @field_validator('name', 'about')
+    @classmethod
+    def plain(cls, value):
+        if re.search(r'https?://|www\.|@', value, re.I):
+            raise ValueError('No contact links')
+        return value
+
+
+class Invite(BaseModel):
+    code: str = Field(pattern='^[0-9a-f]{32}$')
+
+
+def membership(db, gid, person):
+    row = db.execute('''SELECT g.*, m.status FROM travel_groups g LEFT JOIN travel_members m
+        ON g.id=m.gid AND m.person=? WHERE g.id=?''', (person, gid)).fetchone()
+    if not row or (row['visibility'] == 'invite' and not row['status']):
+        raise HTTPException(404, 'Group unavailable')
+    return row
+
+
+def enroll(db, gid, person, status):
+    db.execute('''INSERT INTO travel_members(gid,person,badge,status) VALUES(?,?,?,?)
+                  ON CONFLICT(gid,person) DO NOTHING''', (gid, person, uuid4().hex, status))
+
+
+@router.get('/community/groups')
+def groups(user=Depends(current_user)):
+    with closing(_connect()) as db:
+        return [dict(r) for r in db.execute("""SELECT g.id,g.name,g.about,g.visibility,m.status
+            FROM travel_groups g LEFT JOIN travel_members m ON g.id=m.gid AND m.person=?
+            WHERE (g.visibility!='invite' OR m.status IS NOT NULL)
+            AND COALESCE(m.status,'')!='blocked' ORDER BY CASE WHEN m.status IS NULL THEN 1 ELSE 0 END,g.name""",
+            (_hash(user),)).fetchall()]
+
+
+@router.post('/community/groups')
+def new_group(body: GroupInput, user=Depends(current_user)):
+    require_posting()
+    gid = uuid4().hex
+    with closing(_connect()) as db, db:
+        db.execute('INSERT INTO travel_groups(id,name,about,visibility,creator,invite) VALUES(?,?,?,?,?,?)',
+                   (gid, body.name, body.about, body.visibility, _hash(user), uuid4().hex))
+        enroll(db, gid, _hash(user), 'owner')
+    return {'id': gid}
+
+
+@router.post('/community/groups/redeem')
+def redeem(body: Invite, user=Depends(current_user)):
+    require_posting()
+    with closing(_connect()) as db, db:
+        row = db.execute("SELECT id FROM travel_groups WHERE invite=? AND visibility='invite'", (body.code,)).fetchone()
+        if not row or db.execute('UPDATE travel_groups SET invite=? WHERE id=? AND invite=?',
+                                 (uuid4().hex, row['id'], body.code)).rowcount != 1:
+            raise HTTPException(404, 'Invalid invitation')
+        enroll(db, row['id'], _hash(user), 'member')
+        if membership(db, row['id'], _hash(user))['status'] != 'member':
+            raise HTTPException(403, 'Unavailable')
+        return {'id': row['id']}
+
+
+@router.post('/community/groups/{gid}/join')
+def join_group(gid: str, user=Depends(current_user)):
+    require_posting()
+    with closing(_connect()) as db, db:
+        group = membership(db, gid, _hash(user))
+        if group['visibility'] == 'invite' or group['status'] == 'blocked':
+            raise HTTPException(403, 'Unavailable')
+        enroll(db, gid, _hash(user), 'member' if group['visibility'] == 'public' else 'pending')
+    return {'id': gid}
+
+
+@router.get('/community/groups/{gid}')
+def group_thread(gid: str, user=Depends(current_user)):
+    person = _hash(user)
+    with closing(_connect()) as db:
+        g = membership(db, gid, person)
+        if g['status'] == 'blocked' or (g['visibility'] != 'public' and g['status'] not in ('member','owner')):
+            raise HTTPException(403, 'Members only')
+        messages = []
+        for row in db.execute("""SELECT p.*,m.badge FROM travel_messages p JOIN travel_members m
+                ON p.gid=m.gid AND p.person=m.person WHERE p.gid=? AND m.status!='blocked'
+                ORDER BY stamp DESC LIMIT 100""", (gid,)).fetchall():
+            messages.append(dict(id=row['id'], body=row['body'], mine=row['person']==person,
+                                 author=row['badge'][:6], stamp=row['stamp']))
+        data = {'messages': messages}
+        if g['status'] == 'owner':
+            data['members'] = [dict(r) for r in db.execute(
+                "SELECT badge,status FROM travel_members WHERE gid=? AND status IN ('pending','member')", (gid,)).fetchall()]
+            if g['visibility'] == 'invite':
+                data['code'] = g['invite']
+        return data
+
+
+@router.post('/community/groups/{gid}/messages')
+def publish_group(gid: str, body: Content, user=Depends(current_user)):
+    require_posting()
+    with closing(_connect()) as db, db:
+        if membership(db, gid, _hash(user))['status'] not in ('owner', 'member'):
+            raise HTTPException(403, 'Members only')
+        db.execute('INSERT INTO travel_messages(id,gid,person,body,stamp) VALUES(?,?,?,?,?)',
+                   (uuid4().hex, gid, _hash(user), body.body, datetime.now(timezone.utc).isoformat()))
+    return {'id': gid}
+
+
+@router.post('/community/groups/{gid}/{action}/{target}')
+def manage_group(gid: str, action: str, target: str, user=Depends(current_user)):
+    person = _hash(user)
+    with closing(_connect()) as db, db:
+        role = membership(db, gid, person)['status']
+        if action == 'leave' and role in ('member','pending'):
+            db.execute('DELETE FROM travel_messages WHERE gid=? AND person=?', (gid,person))
+            db.execute('DELETE FROM travel_members WHERE gid=? AND person=?', (gid,person))
+        elif action == 'remove' and role in ('member','owner'):
+            db.execute('DELETE FROM travel_messages WHERE gid=? AND id=? AND (person=? OR ?=1)',
+                       (gid,target,person,int(role=='owner')))
+        elif role == 'owner' and action in ('approve','block','reject'):
+            if action == 'reject':
+                db.execute("DELETE FROM travel_members WHERE gid=? AND badge=? AND status='pending'", (gid,target))
+            else:
+                db.execute('UPDATE travel_members SET status=? WHERE gid=? AND badge=? AND status=?',
+                           ('member' if action=='approve' else 'blocked',gid,target,
+                            'pending' if action=='approve' else 'member'))
+        elif role == 'owner' and action == 'delete' and target == gid:
+            db.execute('DELETE FROM travel_groups WHERE id=?', (gid,))
+        else:
+            raise HTTPException(403, 'Unavailable')
+    return {'id': gid}

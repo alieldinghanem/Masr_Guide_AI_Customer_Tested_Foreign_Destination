@@ -3,6 +3,7 @@ import { MessageCircle, ThumbsUp, UsersRound, MapPin, Send, ShieldCheck } from '
 import { api } from '../api'
 import { useI18n } from '../i18n'
 import { COASTAL_DESTINATIONS } from '../coastalDestinations'
+import Groups from './Groups'
 import TravelerReviews from './TravelerReviews'
 import { EditorialImage, LANDMARK_MEDIA, PhotoCredit } from './EditorialMedia'
 import { COASTAL_MEDIA } from '../coastalMedia'
@@ -274,7 +275,8 @@ export default function TravelerCommunity(props) {
   const [tab, setTab] = useState('posts')
   const copy = labels[lang]
   return <div className="community-shell">
-    <nav className="container social-tabs" aria-label={lang === 'ar' ? 'أقسام المجتمع' : 'Community sections'}>{['posts', 'places'].map(item => <button type="button" key={item} aria-pressed={tab === item} onClick={() => setTab(item)}>{copy[item]}</button>)}</nav>
+    <nav className="container social-tabs" aria-label={lang === 'ar' ? 'أقسام المجتمع' : 'Community sections'}>{['posts', 'groups', 'places'].map(item => <button type="button" key={item} aria-pressed={tab === item} onClick={() => setTab(item)}>{item === 'groups' ? (lang === 'ar' ? 'المجموعات' : 'Groups') : copy[item]}</button>)}</nav>
+    {tab === 'groups' && <Groups key={props.session?.token || 'guest'} {...props} ar={lang === 'ar'} />}
     <div hidden={tab !== 'posts'}><SocialFeed key={props.session?.token || 'guest'} {...props} /></div>
     <div hidden={tab !== 'places'}><TravelerReviews {...props} /></div>
   </div>
