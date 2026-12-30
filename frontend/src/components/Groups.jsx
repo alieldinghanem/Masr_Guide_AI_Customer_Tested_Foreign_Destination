@@ -67,7 +67,7 @@ export default function Groups({ session, onSignIn, ar }) {
           <label>{t('Group name','اسم المجموعة')}<input name="name" minLength={3} maxLength={60} required /></label>
           <label>{t('About and rules','الوصف والقواعد')}<textarea name="about" required minLength={5} maxLength={300}/></label>
           <label>{t('Access','الخصوصية')}<select name="visibility" defaultValue="private">{Object.entries(kinds).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select></label>
-          <small>{t('Public and approval group names and rules are visible to signed-in travelers.','الاسم والقواعد للمجموعات العامة والخاصة ظاهرين للمسافرين المسجلين.')}</small>
+          <small>{t('Signed-in travelers see public and private group names and rules. Deleting your account deletes groups you own and all their posts.','الاسم والقواعد للمجموعات العامة والخاصة ظاهرين للمسافرين المسجلين. حذف حسابك يحذف المجموعات اللي أنشأتها وكل منشوراتها.')}</small>
           <button>{t('Create now','إنشاء الآن')}</button>
         </form>}
         {mode==='invite' && <form onSubmit={submit('/redeem')}><label>{t('Invite code','رمز الدعوة')}<input name="code" required maxLength={32}/></label><button>{t('Join by code','انضم بالرمز')}</button></form>}

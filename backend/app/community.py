@@ -374,16 +374,23 @@ def delete_account_content(user_id):
             db.execute('DELETE FROM community_posts WHERE author_hash=?', (author,))
             db.execute('DELETE FROM community_replies WHERE author_hash=?', (author,))
             db.execute('DELETE FROM community_likes WHERE author_hash=?', (author,))
+            db.execute('DELETE FROM travel_messages WHERE person=?', (author,))
+            db.execute('DELETE FROM travel_members WHERE person=?', (author,))
+            db.execute('DELETE FROM travel_groups WHERE creator=?', (author,))
 
 
 def export_account_content(user_id):
     author = _account_hash(user_id)
     with closing(_connect()) as db:
+        memberships = db.execute("""SELECT g.name,g.visibility,m.status FROM travel_members m
+            JOIN travel_groups g ON g.id=m.gid WHERE m.person=?""", (author,)).fetchall()
+        messages = db.execute('SELECT gid,body,stamp FROM travel_messages WHERE person=?', (author,)).fetchall()
         posts = db.execute('SELECT id,body,topic,target_id,created_at,updated_at,state FROM community_posts WHERE author_hash=?', (author,)).fetchall()
         replies = db.execute('SELECT id,post_id,body,created_at,updated_at,state FROM community_replies WHERE author_hash=?', (author,)).fetchall()
         likes = db.execute('SELECT post_id FROM community_likes WHERE author_hash=?', (author,)).fetchall()
         reports = db.execute('SELECT kind,content_id,reason,status,created_at FROM community_content_reports WHERE reporter_hash=?', (author,)).fetchall()
-    return {'posts': [dict(row) for row in posts], 'replies': [dict(row) for row in replies],
+    return {'groups': [dict(row) for row in memberships], 'group_posts': [dict(row) for row in messages],
+            'posts': [dict(row) for row in posts], 'replies': [dict(row) for row in replies],
             'liked_post_ids': [row['post_id'] for row in likes], 'reports': [dict(row) for row in reports]}
 
 

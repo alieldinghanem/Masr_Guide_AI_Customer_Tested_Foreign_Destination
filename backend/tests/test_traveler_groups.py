@@ -45,5 +45,12 @@ def test_groups(client, monkeypatch, visibility):
         user['id'] = 'guest'
         assert client.get(path).status_code == 403
         assert client.post(path+'/join').status_code == 403
+        assert len(community.export_account_content('guest')['group_posts']) == 1
+        community.delete_account_content('guest')
+        assert not community.export_account_content('guest')['groups']
+        user['id'] = 'owner'
+        assert len(client.get(path).json()['messages']) == 1
+        community.delete_account_content('owner')
+        assert client.get(path).status_code == 404
     finally:
         app.dependency_overrides.pop(community.current_user, None)
