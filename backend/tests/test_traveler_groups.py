@@ -5,6 +5,9 @@ import pytest
 
 @pytest.mark.parametrize('visibility', ['private', 'public', 'invite'])
 def test_groups(client, monkeypatch, visibility):
+    from app import security
+    from collections import defaultdict, deque
+    monkeypatch.setattr(security, '_guard_hits', defaultdict(deque))
     monkeypatch.setattr(community, 'posting_enabled', lambda: True)
     base = '/api/community/groups'
     user = {'id': 'owner'}
